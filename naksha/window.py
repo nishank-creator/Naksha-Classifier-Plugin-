@@ -612,6 +612,11 @@ class NakshaDialog(QDialog):
         self.wire_to.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.wire_to.setMinimumContentsLength(14)
         wform.addRow('To class', self.wire_to)
+        self.wire_preset = QComboBox()
+        self.wire_preset.addItem('Distribution (thin single wires)', (0.30, 0.10, 15.0))
+        self.wire_preset.addItem('Transmission (large or bundled)', (1.50, 0.50, 4.0))
+        self.wire_preset.addItem('Custom', None)
+        wform.addRow('Line type', self.wire_preset)
         self.w_spacing = self.spin(0.01, 100.0, 0.30, 0.05, 2)
         wform.addRow('Wires apart (m)', self.w_spacing)
         self.w_tolerance = self.spin(0.001, 100.0, 0.10, 0.01, 3)
@@ -625,6 +630,23 @@ class NakshaDialog(QDialog):
         wform.addRow('', self.w_limit_height)
         self.w_min_distance = self.spin(0.0, 10000.0, 15.0, 1.0, 2)
         wform.addRow('Min distance from ground (m)', self.w_min_distance)
+        preset_fields = (self.w_spacing, self.w_tolerance, self.w_min_distance)
+
+        def apply_wire_preset(_index):
+            values = self.wire_preset.currentData()
+            if values is None:
+                return
+            for field, value in zip(preset_fields, values):
+                field.blockSignals(True)
+                field.setValue(value)
+                field.blockSignals(False)
+
+        def mark_wire_custom(_value):
+            self.wire_preset.setCurrentIndex(self.wire_preset.count() - 1)
+
+        self.wire_preset.currentIndexChanged.connect(apply_wire_preset)
+        for field in preset_fields:
+            field.valueChanged.connect(mark_wire_custom)
         self.w_find_mode = QComboBox()
         self.w_find_mode.addItem('All wires', 'all')
         self.w_find_mode.addItem('Parallel to alignment', 'parallel')

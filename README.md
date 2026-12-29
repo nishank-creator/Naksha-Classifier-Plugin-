@@ -40,6 +40,8 @@ Other behaviour:
 3. Tick the passes you want and set the source and destination classes.
 4. Run, then check the result on a small area before processing production data.
 
+For large or bundled power lines, set **Line type** on the Wires tab to **Transmission**. It widens the wire spacing and tolerance, so check the result near trees.
+
 ## Rebuilding the native library
 
 `naksha/naksha_refine_native.dll` is prebuilt. To rebuild it, install Visual Studio 2022 Build Tools (MSVC) and run:
@@ -58,6 +60,7 @@ Environment variables:
 | `NAKSHA_PLUGIN_CPU_PERCENT` | Share of logical CPUs used for threads (1-100, default 80) |
 | `NAKSHA_PLUGIN_NO_GPU=1` | Disable GPU use |
 | `NAKSHA_PLUGIN_NO_NUMBA=1` | Disable numba |
+| `NAKSHA_PLUGIN_GROUND_MATCH=0` | Use the looser ground settings from before 1.12.0 |
 
 ## Limitations
 

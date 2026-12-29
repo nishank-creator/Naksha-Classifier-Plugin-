@@ -9,7 +9,7 @@ the ground TIN, fits local planar patches and applies footprint minimum area,
 Z tolerance, the five Accept using thresholds (100/90/80/75/70) and optional
 echo information.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
@@ -1350,6 +1350,15 @@ def _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx, para
 GROUND_TRIM_CELL_M = 1.0
 GROUND_TRIM_QUANTILE = 0.7
 GROUND_TRIM_ABOVE_M = 0.25
+# Settings fitted to reference ground on nine sites. NAKSHA_PLUGIN_GROUND_MATCH=0
+# restores the looser settings above and the automatic accuracy.
+MATCH_ACCURACY_M = 0.2
+MATCH_TRIM_QUANTILE = 0.1
+MATCH_TRIM_ABOVE_M = 0.05
+
+
+def _match_reference():
+    return os.environ.get('NAKSHA_PLUGIN_GROUND_MATCH', '1') != '0'
 
 
 def _ground_above_surface(points):
@@ -1364,10 +1373,13 @@ def _ground_above_surface(points):
     order = np.lexsort((points[:, 2], key))
     first = np.flatnonzero(np.r_[True, np.diff(key[order]) != 0])
     count = np.diff(np.r_[first, len(order)])
-    pick = order[first + (GROUND_TRIM_QUANTILE * (count - 1)).astype(np.int64)]
+    match = _match_reference()
+    quantile = MATCH_TRIM_QUANTILE if match else GROUND_TRIM_QUANTILE
+    above = MATCH_TRIM_ABOVE_M if match else GROUND_TRIM_ABOVE_M
+    pick = order[first + (quantile * (count - 1)).astype(np.int64)]
     surface = _ground_surface_z(points[pick], points[:, :2])
     return np.isfinite(surface) & (points[:, 2] - np.where(np.isfinite(surface), surface, 0.0)
-                                   > GROUND_TRIM_ABOVE_M)
+                                   > above)
 
 
 def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current_ground=None,
@@ -1415,7 +1427,10 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
     if params.method == 'sgf':
         progress(2, 'Semi-global ground filtering')
         pts_idx = np.union1d(seed_source_idx, existing_ground_idx)
-        gmask, stats = sgf_ground_mask(xyz[pts_idx], ground_mask[pts_idx], params,
+        fitted = params
+        if _match_reference() and params.sgf_auto and not params.sgf_override_accuracy:
+            fitted = replace(params, sgf_override_accuracy=True, sgf_accuracy_m=MATCH_ACCURACY_M)
+        gmask, stats = sgf_ground_mask(xyz[pts_idx], ground_mask[pts_idx], fitted,
                                        check_cancel=check_cancel, progress=progress,
                                        trusted_only=(params.seed_method == 'ground_only'))
         accepted = np.zeros(len(xyz), dtype=bool)
@@ -1779,11 +1794,21 @@ def classify_naksha(xyz, before, *, ground, building, sources,
     if classify_wires:
         progress(86, 'Finding wires')
         w_ground = int(wires_ground if wires_ground is not None else ground)
-        after, wires_report = classify_wires_pass(
-            xyz, after, int(w_to), w_from, params_w,
+        # Vegetation has already run and may have banded the conductors. Wires
+        # searches those points under the class they had before.
+        wire_input = after
+        if classify_vegetation:
+            moved = (after != before) & np.isin(after, list(band_codes)) & np.isin(before, list(w_from))
+            if moved.any():
+                wire_input = after.copy()
+                wire_input[moved] = before[moved]
+        labelled, wires_report = classify_wires_pass(
+            xyz, wire_input, int(w_to), w_from, params_w,
             writable=writable, ground_class=w_ground,
             polygons=scope_polygons, check_cancel=check_cancel,
             progress=pass_progress(86, 92))
+        after = after.copy()
+        after[labelled != wire_input] = int(w_to)
         report['wires_changed'] = wires_report['changed']
         report['wires'] = wires_report
     # What the Find Wires pass itself labelled: evidence for span refinement even

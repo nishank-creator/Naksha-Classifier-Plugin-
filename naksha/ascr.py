@@ -25,6 +25,7 @@ MIN_DETECT_HAG_M = 3.0    # conductors are not searched for below this
 MIN_RECOVER_HAG_M = 2.0   # a validated curve may be followed down to this
 MAX_GAP_M = 40.0          # widest hole a span may be joined across
 MIN_SPAN_M = 8.0
+MAX_PASSES = 3            # later passes add almost nothing for the time they take
 
 
 def enabled():
@@ -452,7 +453,7 @@ def _grow(model, cells, points, check_cancel):
 # ---------------------------------------------------------------------------
 def _one_pass(xyz, before, after, *, wire_class, eligible_classes, seed_mask=None,
                       writable=None, ground_class=None, protected_classes=(), check_cancel=lambda: None,
-                      progress=lambda p, t: None):
+                      progress=lambda p, t: None, cache=None):
     """Return (classes, report); only adds `wire_class` to validated curve points.
 
     seed_mask: points the existing Find Wires pass labelled (even if a later
@@ -484,7 +485,11 @@ def _one_pass(xyz, before, after, *, wire_class, eligible_classes, seed_mask=Non
     progress(3, 'Powerline spans: height above ground')
     ground_rows = (np.flatnonzero(finite & ((after == ground_class) | (before == ground_class)))
                    if ground_class is not None else np.empty(0, np.int64))
-    hag = _height_above_ground(xyz, rows, ground_rows)
+    cache = {} if cache is None else cache
+    if not (np.array_equal(cache.get('rows'), rows) and np.array_equal(cache.get('ground'), ground_rows)):
+        cache.clear()
+        cache.update(rows=rows, ground=ground_rows, hag=_height_above_ground(xyz, rows, ground_rows))
+    hag = cache['hag']
     rows = rows[hag >= MIN_RECOVER_HAG_M]
     hag = hag[hag >= MIN_RECOVER_HAG_M]
     if len(rows) < 50:
@@ -497,11 +502,14 @@ def _one_pass(xyz, before, after, *, wire_class, eligible_classes, seed_mask=Non
 
     progress(10, 'Powerline spans: sparse candidate filtering')
     high = np.flatnonzero((hag >= MIN_DETECT_HAG_M) | is_seed)
-    sample = points[high[::max(1, len(high) // 200_000)]]
-    d, _ = cKDTree(points[high]).query(sample[::max(1, len(sample) // 3000)], k=2, workers=threads.count())
-    spacing = float(np.clip(np.median(d[:, 1]), 0.03, 1.0))
-    keys = _cell_keys(points[high], np.zeros(3), 1.0)
-    thin = _member(keys, _thin_cells(keys))
+    if not np.array_equal(cache.get('high'), high):
+        sample = points[high[::max(1, len(high) // 200_000)]]
+        d, _ = cKDTree(points[high]).query(sample[::max(1, len(sample) // 3000)], k=2, workers=threads.count())
+        spacing = float(np.clip(np.median(d[:, 1]), 0.03, 1.0))
+        keys = _cell_keys(points[high], np.zeros(3), 1.0)
+        cache.update(high=high, spacing=spacing, keys=keys, thin=_member(keys, _thin_cells(keys)))
+    spacing, keys = cache['spacing'], cache['keys']
+    thin = cache['thin'].copy()
     if is_seed[high].any():
         thin |= _member(keys, np.unique(keys[is_seed[high]]))
     selected = high[thin]
@@ -630,11 +638,12 @@ def refine_conductors(xyz, before, after, *, wire_class, eligible_classes, seed_
     """
     started = time.perf_counter()
     result, total, report = after, None, {}
-    for number in range(5):
-        step = lambda p, t: progress((number * 20) + p * 0.2, t)
+    cache = {}
+    for number in range(MAX_PASSES):
+        step = lambda p, t: progress((number + p / 100.0) * 100.0 / MAX_PASSES, t)
         result, found = _one_pass(xyz, before, result, wire_class=wire_class,
                                   eligible_classes=eligible_classes, seed_mask=seed_mask,
-                                  progress=step, **options)
+                                  progress=step, cache=cache, **options)
         if total is None:
             total = found['recovered']
             report = found
