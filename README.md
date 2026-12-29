@@ -28,13 +28,9 @@ Other behaviour:
 
 ## Install
 
-1. Build the ZIP:
+1. Download [`Naksha.zip`](#download). Do not unzip it.
 
-   ```
-   python naksha/build_zip.py
-   ```
-
-2. In Naksha, open **Plugins > Manager > Install from ZIP** and select the generated `Naksha_v<version>.zip`.
+2. In Naksha, open **Plugins > Manager > Install from ZIP** and select `Naksha.zip`.
 3. Open **Plugins > Naksha**.
 
 ## Usage
@@ -69,3 +65,19 @@ Environment variables:
 - PRJ mode processes one block at a time, so objects cut by a block edge are judged from the part inside the block.
 - Standalone pole detection is experimental.
 - Tower detection has been verified on synthetic lattice towers only.
+
+## Releasing a new version
+
+1. Change the plugin code in `naksha/`.
+2. Raise `version` in `naksha/manifest.json`.
+3. Push to `main`. GitHub builds `Naksha.zip` and publishes it as the latest release.
+
+If the version is unchanged, the ZIP in the existing release is replaced. Rebuild the native library first if you changed `native_refine.cpp`.
+
+To build the ZIP on your own machine instead, run `python naksha/build_zip.py`.
+
+## Download
+
+[![Download latest Naksha plugin](https://img.shields.io/badge/Download-Latest%20Naksha.zip-2ea44f?style=for-the-badge&logo=github)](https://github.com/nishank-creator/Naksha-Classifier-Plugin-/releases/latest/download/Naksha.zip)
+
+[All versions](https://github.com/nishank-creator/Naksha-Classifier-Plugin-/releases)
