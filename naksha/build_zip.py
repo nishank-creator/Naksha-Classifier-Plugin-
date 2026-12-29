@@ -1,6 +1,7 @@
 """Produce the installable ZIP outside the host project."""
 from pathlib import Path
 import json
+import sys
 import zipfile
 
 
@@ -22,4 +23,4 @@ def build(output=None):
 
 
 if __name__ == '__main__':
-    print(build())
+    print(build(sys.argv[1] if len(sys.argv) > 1 else None))
