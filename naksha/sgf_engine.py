@@ -388,7 +388,7 @@ _TIN_CANDIDATE_CHUNK = 200_000
 
 
 def _tin_refine(xyz, ground, surf, slope_r, island, x0, y0, cell, da, slope, upward, stats,
-                check_cancel=lambda: None):
+                check_cancel=lambda: None, params=None):
     """Selective local TIN refinement (uncertain cells only).
 
     Uncertain = cells where points just outside the SGF acceptance band make up a large
@@ -485,6 +485,14 @@ def _tin_refine(xyz, ground, surf, slope_r, island, x0, y0, cell, da, slope, upw
     acc = np.zeros(len(cand), dtype=bool)
     _k_tin_accept(q, goff, glst, simp, px_, py_, pz_, x0, y0, inv, h, w, tol_b, wb, hb,
                   bool(upward), acc)
+    # Enforce the same triangle constraints as progressive ground before
+    # committing local roughness matches. Keep the SGF first pass independent.
+    if params is not None and acc.any():
+        from .core import _eval_ground_candidates
+        hits = np.flatnonzero(acc)
+        kept = _eval_ground_candidates(xyz, cand[hits], tri, tp, params, one_best=False)
+        acc[hits] = np.isin(cand[hits], kept)
+        stats['sgf_tin_limit_rejected'] = int(len(hits) - len(kept))
     added = int(acc.sum())
     if added:
         ground[cand[acc]] = True
@@ -780,6 +788,9 @@ def sgf_ground_v2(xyz, trusted, params, cell, check_cancel=lambda: None,
 
     progress(80, 'SGF: densifying ground')
     check_cancel()
+    # Bound the residual from the locally corrected surface during recovery,
+    # before those points become anchors for subsequent passes.
+    it_dist = float(params.iteration_distance_m)
     recovered = 0
     hi_cap = 2.0 * da + 0.5 * cell * float(np.tan(np.radians(slope)))
     for _ in range(2):
@@ -791,6 +802,7 @@ def sgf_ground_v2(xyz, trusted, params, cell, check_cancel=lambda: None,
         resid = np.where(cc >= 3, c1 / np.maximum(cc, 1e-9), 0.0)
         sigma = np.sqrt(np.maximum(np.where(cc >= 3, c2 / np.maximum(cc, 1e-9) - resid ** 2, 0.0), 0.0))
         tol2 = np.clip(2.5 * sigma, da / 2.0, 1.5 * da) + 0.5 * cell * slope_r
+        np.minimum(tol2, it_dist, out=tol2)
         before = int(ground.sum())
         _k_densify(xyz, x0, y0, inv, surf, resid, tol2, da / 2.0, cc, island, h, w,
                    ground, hi_cap, 0.0 if low_lim == 0.0 else da)
@@ -800,9 +812,8 @@ def sgf_ground_v2(xyz, trusted, params, cell, check_cancel=lambda: None,
             break
     if os.environ.get('NAKSHA_PLUGIN_SGF_TIN', '1') != '0':
         _tin_refine(xyz, ground, surf, slope_r, island, x0, y0, cell, da, slope,
-                    bool(getattr(params, 'add_only_upward', False)), stats, check_cancel)
+                    bool(getattr(params, 'add_only_upward', False)), stats, check_cancel, params=params)
     # iteration distance / angle (and reduce-angle-on-short-edges) limits
-    it_dist = float(getattr(params, 'iteration_distance_m', 0.0))
     it_ang = float(getattr(params, 'iteration_angle_deg', 0.0))
     if it_dist > 0 and it_ang > 0:
         ix = np.clip(((xyz[ground, 0] - x0) * inv).astype(np.int64), 0, w - 1)

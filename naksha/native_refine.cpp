@@ -700,8 +700,13 @@ NK_REFINE_API int nk_extract_segments(const double* pts, const double* dirs,
         n > std::numeric_limits<int32_t>::max() || n_seeds < 0 || tol <= 0.0)
         return -1;
     std::vector<uint8_t> free_pt(use, use + n);
-    std::vector<int32_t> all(static_cast<size_t>(n));
-    for (int64_t i = 0; i < n; ++i) { all[size_t(i)] = int32_t(i); out_label[i] = -1; }
+    // Only linear voxels can ever enter score_line. Keep original IDs and
+    // order, and still use the full cloud for the purity test below.
+    std::vector<int32_t> all;
+    for (int64_t i = 0; i < n; ++i) {
+        if (use[i]) all.push_back(int32_t(i));
+        out_label[i] = -1;
+    }
     std::vector<LineScore> first(static_cast<size_t>(n_seeds));
     #pragma omp parallel num_threads(nk_team())
     {
@@ -752,6 +757,7 @@ NK_REFINE_API int nk_extract_segments(const double* pts, const double* dirs,
             for (int c = 0; c < 3; ++c) { o[c] = no[c]; d[c] = nd[c]; }
         }
         double length = sc.hi - sc.lo;
+        if (length < min_length) continue;
         // Purity: a member is thin. A line cut through foliage has many returns
         // just outside the tolerance.
         int64_t core = 0, shell = 0;
@@ -767,7 +773,7 @@ NK_REFINE_API int nk_extract_segments(const double* pts, const double* dirs,
             if (r2 <= s2) ++shell;
         }
         double purity = shell ? double(core) / double(shell) : 0.0;
-        if (length < min_length || purity < min_purity) continue;
+        if (purity < min_purity) continue;
         double sum2 = 0.0;
         for (int32_t i : members) {
             const double* p = pts + int64_t(i) * 3;

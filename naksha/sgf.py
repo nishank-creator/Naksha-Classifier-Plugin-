@@ -858,8 +858,7 @@ def _replace_params(params, changes):
 
 def _apply_ground_limits(params, plan=None):
     """The ground fields keep their meaning with SGF: terrain angle caps the
-    steepest ground slope; a Max building size larger than the automatic island size raises the
-    roof/terrace island size (smaller values never shrink it). Iteration angle/distance are applied by the engine."""
+    steepest ground slope; Max building size sets automatic island size unless explicitly overridden. Iteration angle/distance are applied by the engine."""
     import dataclasses
     changes = {}
     if getattr(params, 'adaptive_thresholds', False) and plan and plan.get('slope_p90_deg') is not None:
@@ -874,7 +873,7 @@ def _apply_ground_limits(params, plan=None):
     if 0.0 < terrain < float(params.sgf_max_slope_deg):
         changes['sgf_max_slope_deg'] = terrain
     mb = float(getattr(params, 'max_building_size_m', 60.0))
-    if mb > float(params.sgf_island_size_m):
+    if getattr(params, 'sgf_auto', False) and not getattr(params, 'sgf_override_island_size', False):
         changes['sgf_island_size_m'] = mb
     if not changes:
         return params

@@ -123,7 +123,12 @@ def detect(xyz, classes, sources, params, writable, cancel, progress):
     keys = np.floor((xyz[ids,0]-origin[0])/.75).astype(np.int64)*stride
     keys += np.floor((xyz[ids,1]-origin[1])/.75).astype(np.int64)
     z = np.floor((xyz[ids,2]-origin[2])/.5).astype(np.int64)
-    order = np.lexsort((z,keys))
+    # A stable packed sort preserves the original tie order within a height bin.
+    levels = int(z.max()) + 1
+    if int(keys.max()) < np.iinfo(np.int64).max // levels:
+        order = np.argsort(keys * levels + z, kind='stable')
+    else:
+        order = np.lexsort((z,keys))
     ids,keys,z = ids[order],keys[order],z[order]
     del order
     starts = np.flatnonzero(np.r_[True,keys[1:]!=keys[:-1]])

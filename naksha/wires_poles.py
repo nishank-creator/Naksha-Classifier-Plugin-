@@ -564,14 +564,27 @@ def _fit_wire_chain(coords, params, align_segments):
 def _near_wire_segments(points, wire_segments, tolerance):
     near = np.zeros(len(points), dtype=bool)
     tol = float(tolerance)
+    # Index the widest axis once and retain the exact 3-D box and distance tests.
+    order = None
+    if len(points) >= 2048 and len(wire_segments) >= 8:
+        axis = int(np.ptp(points, axis=0).argmax())
+        order = np.argsort(points[:, axis])
+        coord = points[order, axis]
     for segments in wire_segments:
         if len(segments) == 0:
             continue
         nodes = segments.reshape(-1, 3)
         lo = nodes.min(axis=0) - tol - 1e-9
         hi = nodes.max(axis=0) + tol + 1e-9
-        box = np.all((points >= lo) & (points <= hi), axis=1)
-        idx = np.flatnonzero(box & ~near)
+        if order is None:
+            box = np.all((points >= lo) & (points <= hi), axis=1)
+            idx = np.flatnonzero(box & ~near)
+        else:
+            left = coord.searchsorted(lo[axis])
+            right = coord.searchsorted(hi[axis], side='right')
+            rows = order[left:right]
+            q = points[rows]
+            idx = rows[np.all((q >= lo) & (q <= hi), axis=1) & ~near[rows]]
         if not len(idx):
             continue
         q = points[idx]
@@ -800,7 +813,7 @@ def _score_pole_angle(angle_deg, group_pts, group_tree, prep, base_xy, base_z,
     ty = base_xy[1] + sa * sx + ca * sy
     q = np.column_stack([tx, ty, sz])
     k = min(2, len(group_pts))
-    gdist, gidx = group_tree.query(q, k=k, workers=threads.count())
+    gdist, gidx = group_tree.query(q, k=k, workers=1 if len(q) < 4096 else threads.count())
     if k == 1:
         gdist = gdist[:, None]
         gidx = gidx[:, None]
@@ -823,7 +836,7 @@ def _score_pole_angle(angle_deg, group_pts, group_tree, prep, base_xy, base_z,
 
     stree = cKDTree(q)
     ks = min(2, len(q))
-    _gd, si = stree.query(group_pts, k=ks, workers=threads.count())
+    _gd, si = stree.query(group_pts, k=ks, workers=1 if len(group_pts) < 4096 else threads.count())
     if ks == 1:
         si = si[:, None]
     sp = q[si]

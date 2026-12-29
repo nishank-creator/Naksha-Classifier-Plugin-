@@ -141,7 +141,7 @@ def _voxelize(points, voxel):
 def _pca(points, tree, query, k):
     """Linearity, scattering and principal direction from k neighbours."""
     k = min(k, len(points))
-    _d, idx = tree.query(query, k=k, workers=threads.count())
+    _d, idx = tree.query(query, k=k, workers=min(threads.count(), max(1, len(query) // 2048)))
     idx = np.ascontiguousarray(np.asarray(idx).reshape(len(query), -1), dtype=np.int32)
     native = _native.pca_batch(points, idx)
     if native is None:
@@ -168,9 +168,11 @@ def _multiscale(voxels):
     return tree, lin, scatter, axis
 
 
-def _spacing(points):
+def _spacing(points, tree=None):
     sample = points[::max(1, len(points) // 4000)]
-    d, _ = cKDTree(points).query(sample, k=2, workers=threads.count())
+    if tree is None:
+        tree = cKDTree(points)
+    d, _ = tree.query(sample, k=2, workers=1)
     return float(np.median(d[:, 1]))
 
 
@@ -578,7 +580,7 @@ def refine_towers(xyz, before, after, *, tower_class, eligible_classes, writable
         local = index.query(px, py, WINDOW_RADIUS_M)
         points = xyz[rows[local]] - origin
         ground_z = float(np.median(xyz[rows[local], 2] - hag[local])) - origin[2]
-        spacing = _spacing(upper)
+        spacing = _spacing(upper, upper_tree)
         spacing = min(spacing, _spacing(points[::max(1, len(points) // 100_000)]))
         voxel = float(np.clip(1.4 * spacing, 0.14, 0.35))
         voxels, _inv = _voxelize(points, voxel)

@@ -1112,56 +1112,70 @@ def _dedupe_xy(points, indices):
     return idx[np.sort(first)]
 
 
-def _locate_simplices(tin, anchor_xy, query_xy, k=28, block=8192):
-    """Locate the containing TIN triangle for each query point.
+try:
+    from numba import njit
+except ImportError:
+    njit = None
 
-    A KD-tree of triangle centroids plus vectorised barycentric tests avoids
-    the slow first call of scipy's find_simplex on large triangulations.
-    Points outside the triangulation get -1.
-    """
-    nq = len(query_xy)
-    out = np.full(nq, -1, dtype=np.int64)
-    if not nq:
-        return out
-    simplices = tin.simplices
-    ns = len(simplices)
-    if ns == 0:
-        return out
-    verts = anchor_xy[simplices]
-    cent = verts.mean(axis=1)
-    kk = min(int(k), ns)
-    tree = cKDTree(cent)
-    tol = 1e-9
-    for start in range(0, nq, block):
-        stop = min(start + block, nq)
-        q = query_xy[start:stop]
-        _, idx = tree.query(q, k=kk, workers=threads.count())
-        idx = np.asarray(idx, dtype=np.intp).reshape(len(q), kk)
-        v = verts[idx]  # (m, kk, 3, 2)
-        ax = v[:, :, 0, 0]; ay = v[:, :, 0, 1]
-        bx = v[:, :, 1, 0]; by = v[:, :, 1, 1]
-        cx = v[:, :, 2, 0]; cy = v[:, :, 2, 1]
-        den = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-        px = q[:, 0, None] - ax; py = q[:, 1, None] - ay
-        safe = np.abs(den) > 1e-15
-        w1 = np.where(safe, (px * (cy - ay) - py * (cx - ax)) / np.where(safe, den, 1.0), -1.0)
-        w2 = np.where(safe, ((bx - ax) * py - (by - ay) * px) / np.where(safe, den, 1.0), -1.0)
-        w0 = 1.0 - w1 - w2
-        hit = safe & (w0 >= -tol) & (w1 >= -tol) & (w2 >= -tol)
-        any_hit = hit.any(axis=1)
-        if np.any(any_hit):
-            rows = np.flatnonzero(any_hit)
-            col = hit[rows].argmax(axis=1)
-            out[start + rows] = idx[rows, col]
-    return out
+if njit is not None:
+    @njit(cache=True)
+    def _walk_triangles(vertices, triangles, neighbours, queries, starts):
+        """Walk across the edge opposite a negative barycentric coordinate."""
+        for i in range(len(queries)):
+            t = starts[i]
+            if t < 0:
+                continue
+            starts[i] = -2  # fall back to Qhull on degeneracy or a long walk
+            for _ in range(64):
+                if t < 0:
+                    starts[i] = -1
+                    break
+                if t >= len(triangles):
+                    break
+                a, b, c = triangles[t]
+                x, y = vertices[a, 0], vertices[a, 1]
+                bx, by = vertices[b, 0] - x, vertices[b, 1] - y
+                cx, cy = vertices[c, 0] - x, vertices[c, 1] - y
+                dx, dy = queries[i, 0] - x, queries[i, 1] - y
+                det = bx * cy - by * cx
+                if abs(det) < 1e-15:
+                    break
+                u = (dx * cy - dy * cx) / det
+                v = (bx * dy - by * dx) / det
+                w = 1.0 - u - v
+                if min(u, v, w) >= -1e-9:
+                    starts[i] = t
+                    break
+                edge = 0 if w <= min(u, v) else (1 if u <= v else 2)
+                t = neighbours[t, edge]
+
+
+def _locate_simplices(tin, xy):
+    if njit is None:
+        return tin.find_simplex(xy, tol=1e-9)
+    # Start at a triangle incident to the nearest vertex. Unlike a fixed
+    # number of nearest centroids this also handles narrow triangles.
+    nearest = cKDTree(tin.points).query(xy, workers=1)[1]
+    # Qhull can omit coincident vertices. Build only valid triangle IDs
+    # and let find_simplex handle queries nearest an omitted vertex.
+    incident = np.full(len(tin.points), -2, dtype=np.int32)
+    ids = np.arange(len(tin.simplices), dtype=np.int32)
+    for col in range(3):
+        incident[tin.simplices[:, col]] = ids
+    result = incident[nearest]
+    _walk_triangles(tin.points, tin.simplices, tin.neighbors, xy, result)
+    retry = result == -2
+    if retry.any():
+        result[retry] = tin.find_simplex(xy[retry], tol=1e-9)
+    return result
 
 
 def _eval_ground_candidates(xyz, remaining_idx, tin, anchor_idx, params, one_best,
                             apply_reduction=True):
     """Apply the acceptance tests to candidate points."""
     xy = xyz[remaining_idx, :2]
-    anchor_xy = xyz[anchor_idx, :2]
-    s_all = _locate_simplices(tin, anchor_xy, xy)
+    # Centroid proximity cannot guarantee containment for thin triangles.
+    s_all = _locate_simplices(tin, xy)
     inside = np.flatnonzero(s_all >= 0)
     if not len(inside):
         return np.empty(0, dtype=np.intp)
@@ -1228,10 +1242,7 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
     if params.seed_method == 'ground_only':
         seed_idx = existing_ground_idx
     else:
-        # The seed grid uses the Max building size, capped at 10 m
-        # so the initial TIN always spans the data.  Elevated roof/canopy cell
-        # lows are dropped by comparing each seed with its neighbouring seeds.
-        seed_cell = min(float(params.max_building_size_m), 10.0)
+        seed_cell = float(params.max_building_size_m)
         seed_idx = _cell_low_seeds(xyz, seed_source_idx, seed_cell)
         seed_idx = _filter_elevated_seeds(xyz, seed_idx, seed_cell)
         seed_idx = _filter_seed_outliers(xyz, seed_idx, seed_cell)
