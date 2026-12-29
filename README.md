@@ -55,7 +55,7 @@ Environment variables:
 | Variable | Effect |
 | --- | --- |
 | `NAKSHA_PLUGIN_CPU_THREADS` | Exact CPU thread count |
-| `NAKSHA_PLUGIN_CPU_PERCENT` | Share of CPU cores to use (1-100) |
+| `NAKSHA_PLUGIN_CPU_PERCENT` | Share of logical CPUs used for threads (1-100, default 80) |
 | `NAKSHA_PLUGIN_NO_GPU=1` | Disable GPU use |
 | `NAKSHA_PLUGIN_NO_NUMBA=1` | Disable numba |
 

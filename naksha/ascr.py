@@ -19,7 +19,6 @@ from scipy.spatial import cKDTree
 
 from . import native_kernels as _native
 from .tower_refine import _height_above_ground, _pca, _voxelize
-from concurrent.futures import ThreadPoolExecutor
 from . import threads
 
 MIN_DETECT_HAG_M = 3.0    # conductors are not searched for below this
@@ -298,7 +297,7 @@ def _isolation(model, cloud, tree, linear):
     u = np.polyval(model['u'], s)
     xy = model['origin'] + np.outer(s, model['axis']) + np.outer(u, model['normal'])
     samples = np.column_stack([xy, _height(model, s)])
-    hits = tree.query_ball_point(samples, 1.2)
+    hits = tree.query_ball_point(samples, 1.2, workers=threads.count())
     near = np.unique(np.concatenate([np.asarray(h, np.int64) for h in hits]
                                     + [np.empty(0, np.int64)]))
     if not len(near):
@@ -309,34 +308,23 @@ def _isolation(model, cloud, tree, linear):
     return float(core.sum() / max(core.sum() + clutter, 1))
 
 
-def _ordered(function, items):
-    """function(item) for every item on the thread budget, results in input order."""
-    workers = min(threads.count(), len(items))
-    if workers < 2:
-        return [function(item) for item in items]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(function, items))
-
-
 def _spread_models(models, cloud, tree, seed_tree, linear):
     """Validated, de-duplicated conductor models, strongest first."""
-    def validate(pair):
-        model, points = pair
+    accepted = []
+    for model, points in models:
         if model['length'] < MIN_SPAN_M or model['rms'] > 0.2 or model['inliers'] < 0.75:
-            return None
+            continue
         mid = 0.5 * (model['smin'] + model['smax'])
         slope = max(abs(_height(model, t + 0.5) - _height(model, t - 0.5))
                     for t in (model['smin'], mid, model['smax']))
         if slope > 0.8 or _occupancy(model, points) < 0.3:
-            return None
+            continue
         model['seeded'] = 0.0
         if seed_tree is not None:
-            d, _ = seed_tree.query(points, k=1, distance_upper_bound=0.4)
+            d, _ = seed_tree.query(points, k=1, distance_upper_bound=0.4, workers=threads.count())
             model['seeded'] = float(np.mean(np.isfinite(d)))
         model['isolation'] = _isolation(model, cloud, tree, linear)
-        return model, points
-
-    accepted = [pair for pair in _ordered(validate, models) if pair is not None]
+        accepted.append((model, points))
     accepted.sort(key=lambda mp: (mp[0]['seeded'] >= 0.3, mp[0]['length'] * mp[0]['inliers']),
                   reverse=True)
     reference = [m for m, _p in accepted if m['seeded'] >= 0.3]
@@ -572,11 +560,11 @@ def _one_pass(xyz, before, after, *, wire_class, eligible_classes, seed_mask=Non
             chains.append(cloud[group])
     check_cancel()
     chains = _merge_chains(chains)
-    long_chains = [chain for chain in chains
-                   if np.ptp(chain[:, :2], axis=0).max() >= 0.6 * MIN_SPAN_M]
-    check_cancel()
-    models = [model for spans in _ordered(_segment_spans, long_chains) for model in spans]
-    check_cancel()
+    models = []
+    for chain in chains:
+        check_cancel()
+        if np.ptp(chain[:, :2], axis=0).max() >= 0.6 * MIN_SPAN_M:
+            models.extend(_segment_spans(chain))
     seed_cloud = cloud[voxel_seed]
     seed_tree = cKDTree(seed_cloud) if len(seed_cloud) else None
     models = _spread_models(models, cloud, tree, seed_tree, linear | (lin >= 0.85))
