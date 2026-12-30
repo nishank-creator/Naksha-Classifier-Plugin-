@@ -35,7 +35,7 @@ Other behaviour:
 
 ## Usage
 
-1. Open a LAS/LAZ cloud, or load a PRJ and choose **PRJ block files**.
+1. Open one or more LAS/LAZ files together and choose **Entire loaded cloud**. Use **Selected fences** to restrict edits. For separate classified copies choose **PRJ block files**.
 2. Apply your PTC file so that the classes are listed.
 3. Tick the passes you want and set the source and destination classes.
 4. Run, then check the result on a small area before processing production data.
@@ -84,3 +84,8 @@ To build the ZIP on your own machine instead, run `python naksha/build_zip.py`.
 [![Download latest Naksha plugin](https://img.shields.io/badge/Download-Latest%20Naksha.zip-2ea44f?style=for-the-badge&logo=github)](https://github.com/nishank-creator/Naksha-Classifier-Plugin-/releases/latest/download/Naksha.zip)
 
 [All versions](https://github.com/nishank-creator/Naksha-Classifier-Plugin-/releases)
+
+
+## Loaded collections
+
+In 1.14.1 the plugin uses the host collection directory to map each source point to its native node. It checks source files and routing before classification and processes files individually. Geometry is evaluated per file, so features spanning a file boundary may be incomplete. The staged edits are applied together with one Undo entry. Cancellation before applying discards all staged edits. Save in Naksha to retain changes. The PRJ copy workflow remains separate.

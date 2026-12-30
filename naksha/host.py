@@ -19,10 +19,12 @@ class Session:
                 or getattr(app, '_ai_preparation_worker', None)):
             raise ValueError('Another classification is running. Finish it before Naksha.')
         self.path = self.view.lnt_path
-        if is_collection(self.path):
-            raise ValueError('Open one LAS/LAZ file. Collection processing is not supported in this version.')
+        self.collection = is_collection(self.path)
+        self.member = None
+        self.pending = None
         self.source = getattr(app, '_lnt_source_path', None)
-        if not self.source or not os.path.isfile(self.source) or os.path.splitext(self.source)[1].lower() not in ('.las', '.laz'):
+        if not self.collection and (not self.source or not os.path.isfile(self.source)
+                or os.path.splitext(self.source)[1].lower() not in ('.las', '.laz')):
             raise ValueError('The original LAS/LAZ source of the loaded cloud is unavailable.')
         store = getattr(app, '_lnt_section_store', None)
         if store is not None and getattr(store, 'view', None) is self.view:
@@ -33,7 +35,53 @@ class Session:
         self.bridge = LntAiBridge(app, self.view)
         self.dataset = None
 
+    def classify_collection(self, classify, polygons, check, emit):
+        """Read one source at a time. Stage only edits in global native coordinates."""
+        from gui.lnt_ai_batch import collection_members
+        check()
+        emit(0, 'Checking loaded LAS/LAZ files and tile mappings')
+        members = collection_members(self.path, polygons)
+        total = sum(int(m['total']) for m in members) or 1
+        done = 0
+        edits = []
+        for i, member in enumerate(members):
+            check()
+            self.source = member['source']
+            # Keep full-file context for terrain and clip writes in Worker.classify.
+            self.member = dict(member, polygons=None)
+            size = int(member['total'])
+            tag = f"{i+1}/{len(members)} {os.path.basename(self.source)}"
+            def progress(value, text):
+                emit(int((90*done + size*min(90, value*.9))/total), f"{tag} | {text}")
+            try:
+                if not size:
+                    continue
+                before, after, report = classify(self, progress)
+                check()
+                mask = before != after
+                if mask.any():
+                    nodes, local = self.bridge.identity(mask)
+                    edits.append((nodes, local, self.bridge.on_disk[mask], after[mask]))
+                del before, after, mask, report
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"{tag}: {exc}") from exc
+            finally:
+                self.dataset = None
+                self.bridge.discard_cache()
+                self.member = None
+                done += size
+        check()
+        if edits:
+            self.pending = tuple(np.concatenate(column) for column in zip(*edits))
+        return dict(loaded_files=len(members))
+
     def prepare(self, progress):
+        if self.collection:
+            self.dataset = self.bridge.prepare(self.source, progress, member=self.member,
+                                               flush_store=False)
+            return self.dataset
         # Member reads stream LAS chunks instead of retaining a LasData object.
         from gui.lnt_class_counts import read_directory
         _, entries = read_directory(self.path)
@@ -50,22 +98,28 @@ class Session:
             raise ValueError('The loaded cloud or its classes changed during classification. Run Naksha again.')
         if getattr(app, 'active_ptc_schema', None) != self.schema:
             raise ValueError('The applied PTC changed during classification. Run Naksha again.')
-        before, after = np.asarray(before), np.asarray(after)
-        if before.shape != after.shape or before.shape != self.dataset['classification'].shape:
-            raise ValueError('The classification result has a different point count.')
-        changed = before != after
         allowed = {int(c) for c in destinations}
-        if np.any(~np.isin(after[changed], list(allowed))):
+        if self.collection:
+            if self.pending is None:
+                return 0
+            node, local, old_slots, values = self.pending
+            self.pending = None
+        else:
+            before, after = np.asarray(before), np.asarray(after)
+            if before.shape != after.shape or before.shape != self.dataset['classification'].shape:
+                raise ValueError('The classification result has a different point count.')
+            changed = before != after
+            if not changed.any():
+                return 0
+            node, local = self.bridge.identity(changed)
+            rows = np.flatnonzero(changed)
+            old_slots = self.bridge.on_disk[rows].copy()
+            values = after[rows]
+        if np.any(~np.isin(values, list(allowed))):
             raise ValueError('Rejected a result that writes to an unexpected destination class.')
-        if not changed.any():
-            return 0
-        rows = np.flatnonzero(changed)
-        # Native Undo stores byte slots, not user-facing PTC numbers (>255).
-        old_slots = self.bridge.on_disk[rows].copy()
         # Convert only the changed rows to native class slots, using the same
         # mapping as LntAiBridge.commit().
         from gui.class_slots import slot_for
-        values = after[rows]
         codes, inverse = np.unique(values, return_inverse=True)
         slots = []
         for code in codes.tolist():
@@ -74,7 +128,6 @@ class Session:
                 raise ValueError(f'Invalid AI class number: {code}')
             slots.append(slot)
         new_slots = np.asarray(slots, dtype=np.uint8)[inverse].reshape(values.shape)
-        node, local = self.bridge.identity(changed)
         # Group by native node so each affected leaf tile is rebuilt once per
         # group.  Chunks stay bounded to keep GPU uploads small and let the
         # view render between chunks instead of saturating the GPU in one call.
@@ -83,8 +136,8 @@ class Session:
         local_s = local[order]
         old_s = old_slots[order]
         new_s = new_slots[order]
-        rows_s = rows[order]
-        m = len(rows)
+        rows_s = None if self.collection else rows[order]
+        m = len(node)
         # Larger batches for very large edits (fewer leaf rebuilds and GPU uploads);
         # presentation below is time-throttled so the view stays responsive.
         target = 65_536 if m < 1_000_000 else (262_144 if m < 10_000_000 else 524_288)
@@ -109,9 +162,9 @@ class Session:
         if cur_start is not None:
             chunks.append((cur_start, cur_end))
 
-        old_disk_changed = self.bridge.on_disk[rows].copy()
-        self.bridge.begin(self.dataset)
-        self.dataset['classification'] = after.copy()
+        if not self.collection:
+            self.bridge.begin(self.dataset)
+            self.dataset['classification'] = after.copy()
         written = []
         try:
             from gui.lnt_ai_bridge import sync_store_rows
@@ -133,8 +186,9 @@ class Session:
                 if not native.set_classes(n_chunk, l_chunk, ns_chunk,
                                           old_classification=os_chunk):
                     raise RuntimeError(f'Could not write AI classes into the .lnt: {native.last_error}')
-                written.append((n_chunk, l_chunk, os_chunk, ns_chunk, rows_s[s:e]))
-                self.bridge.on_disk[rows_s[s:e]] = ns_chunk
+                written.append((n_chunk, l_chunk, os_chunk, ns_chunk))
+                if not self.collection:
+                    self.bridge.on_disk[rows_s[s:e]] = ns_chunk
                 try:
                     sync_store_rows(app, self.view, n_chunk, l_chunk, ns_chunk)
                 except Exception as exc:
@@ -166,7 +220,7 @@ class Session:
         except Exception:
             # Roll back every chunk already written, newest first, so a failed
             # apply cannot leave a half-written classification.
-            for n_chunk, l_chunk, os_chunk, ns_chunk, r_chunk in reversed(written):
+            for n_chunk, l_chunk, os_chunk, ns_chunk in reversed(written):
                 try:
                     self.view.native.set_classes(n_chunk, l_chunk, os_chunk,
                                                  old_classification=ns_chunk)
@@ -174,8 +228,9 @@ class Session:
                     _sync(app, self.view, n_chunk, l_chunk, os_chunk)
                 except Exception as exc:
                     print(f'[Naksha] Rollback warning: {exc}')
-            self.bridge.on_disk[rows] = old_disk_changed
-            self.dataset['classification'] = before.copy()
+            if not self.collection:
+                self.bridge.on_disk[rows] = old_slots
+                self.dataset['classification'] = before.copy()
             try:
                 self.view.native.request_redraw()
                 from PySide6.QtWidgets import QApplication
@@ -184,7 +239,8 @@ class Session:
                 pass
             raise
         finally:
-            self.bridge.end()
+            if not self.collection:
+                self.bridge.end()
         # Final presentation: request a redraw; the view timer draws the last
         # batch without a forced synchronous GPU frame.
         try:
@@ -218,9 +274,10 @@ class Session:
             refresh_point_statistics(app)
         except Exception as exc:
             print(f'[Naksha] Statistics refresh skipped: {exc}')
-        return int(changed.sum())
+        return int(m)
 
     def close(self):
+        self.pending = None
         self.bridge.discard_cache()
         self.bridge.deleteLater()
         self.dataset = None

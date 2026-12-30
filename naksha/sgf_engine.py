@@ -465,11 +465,15 @@ def _tin_refine(xyz, ground, surf, slope_r, island, x0, y0, cell, da, slope, upw
     s0 = np.flatnonzero(np.concatenate(([True], bks[1:] != bks[:-1])))
     e0 = np.concatenate((s0[1:], [len(ob)]))
     sig = np.full(hb * wb, da / 2.0)
-    for a, b in zip(s0, e0):
-        if b - a >= 5:
-            v = rg[ob[a:b]]
-            med = v[(b - a) // 2] if False else np.median(v)
-            sig[bks[a]] = 1.4826 * np.median(np.abs(v - med))
+    # The first lexsort already orders residuals within each block.
+    mid = (s0 + e0 - 1) // 2
+    median = (rg[ob[mid]] + rg[ob[(s0 + e0) // 2]]) * 0.5
+    deviations = np.abs(rg[ob] - np.repeat(median, e0 - s0))
+    ranks = np.lexsort((deviations, bks))
+    mad = (deviations[ranks[mid]] + deviations[ranks[(s0 + e0) // 2]]) * 0.5
+    enough = e0 - s0 >= 5
+    sig[bks[s0[enough]]] = 1.4826 * mad[enough]
+    del deviations, ranks, median, mad
     tol_b = np.clip(2.5 * sig, da / 2.0, 1.5 * da)
     t1 = time.perf_counter()
     stats['sgf_tin_prep_s'] = round(t1 - t0, 2)
@@ -804,8 +808,12 @@ def sgf_ground_v2(xyz, trusted, params, cell, check_cancel=lambda: None,
         tol2 = np.clip(2.5 * sigma, da / 2.0, 1.5 * da) + 0.5 * cell * slope_r
         np.minimum(tol2, it_dist, out=tol2)
         before = int(ground.sum())
-        _k_densify(xyz, x0, y0, inv, surf, resid, tol2, da / 2.0, cc, island, h, w,
-                   ground, hi_cap, 0.0 if low_lim == 0.0 else da)
+        from . import native_kernels
+        args = (xyz, x0, y0, inv, surf, resid, tol2, da / 2.0, cc, island, h, w,
+                ground, hi_cap, 0.0 if low_lim == 0.0 else da)
+        stats['native_recovery'] = native_kernels.sgf_recover(*args)
+        if not stats['native_recovery']:
+            _k_densify(*args)
         added = int(ground.sum()) - before
         recovered += added
         if added < max(50, 0.0005 * n):

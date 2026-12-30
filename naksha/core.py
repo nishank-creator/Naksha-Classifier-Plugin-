@@ -230,6 +230,7 @@ class GroundParams:
     distance_weight: float = 50.0
     add_only_upward: bool = False
     adaptive_thresholds: bool = False
+    fast_tin: bool = True
     naksha_compatible_densification: bool = True
     complete_ground_from_final_tin: bool = True
     forest_filter: bool = False
@@ -426,24 +427,31 @@ def _walk_order(xy):
     return np.lexsort((y, strip)) if order is None else order
 
 
-_TIN_CACHE = {}
+from threading import local as _thread_local
+_surfaces = _thread_local()
+
+
+def _tin_cache():
+    if not hasattr(_surfaces, "cache"):
+        _surfaces.cache = {}
+    return _surfaces.cache
 
 
 def _shared_tin(base_xy):
     """Delaunay of ``base_xy``, reused while the ground points are unchanged."""
     key = (base_xy.shape, hashlib.blake2b(np.ascontiguousarray(base_xy).data, digest_size=16).digest())
-    tin = _TIN_CACHE.get(key)
+    tin = _tin_cache().get(key)
     if tin is None:
         try:
             tin = Delaunay(base_xy)
         except QhullError:
             return None
-        _TIN_CACHE.clear()          # one surface only: bounded memory
-        _TIN_CACHE[key] = tin
+        _tin_cache().clear()          # one surface only: bounded memory
+        _tin_cache()[key] = tin
     return tin
 
 
-def _ground_surface_z(ground_xyz, query_xy, max_edge_m=None, check_cancel=lambda: None):
+def _ground_surface_z(ground_xyz, query_xy, max_edge_m=None, check_cancel=lambda: None, direct=False):
     """Interpolate the ground class TIN at query XY positions.
 
     Returns NaN where the query point is outside the TIN or inside a triangle
@@ -491,6 +499,38 @@ def _ground_surface_z(ground_xyz, query_xy, max_edge_m=None, check_cancel=lambda
     tin = _shared_tin(base_xy)
     if tin is None:
         return out
+    if direct and njit is not None and max_edge_m is None and len(query_xy) >= 20000:
+        # Avoid materializing every inverse matrix just to test wire height.
+        # Same Delaunay faces, spatially seeded walks in bounded chunks.
+        incident = np.full(len(base_xy), -2, dtype=np.int32)
+        ids = np.arange(len(tin.simplices), dtype=np.int32)
+        for col in range(3):
+            incident[tin.simplices[:, col]] = ids
+        valid = np.flatnonzero(incident >= 0)
+        tree = cKDTree(base_xy[valid])
+        for start in range(0, len(query_xy), 200000):
+            check_cancel()
+            q = query_xy[start:start+200000] - origin
+            nearest = tree.query(q, workers=threads.count())[1]
+            faces = incident[valid[nearest]]
+            _walk_triangles(tin.points, tin.simplices, tin.neighbors, q, faces, 100*np.finfo(float).eps)
+            rows = np.flatnonzero(faces >= 0)
+            ia, ib, ic = tin.simplices[faces[rows]].T
+            a = base_xy[ia]
+            bx, by = (base_xy[ib] - a).T
+            cx, cy = (base_xy[ic] - a).T
+            dx, dy = (q[rows] - a).T
+            det = bx*cy - by*cx
+            u = (dx*cy - dy*cx)/det
+            v = (bx*dy - by*dx)/det
+            inside = np.minimum(np.minimum(u, v), 1-u-v) >= -100*np.finfo(float).eps
+            height = (1-u-v)*ref[ia,2] + u*ref[ib,2] + v*ref[ic,2]
+            out[start+rows[inside]] = height[inside]
+            retry = np.flatnonzero(faces == -2) + start
+            if len(retry):
+                out[retry] = query_with(tin, retry)
+        return out
+    _parallel_transforms(tin)
     order = _walk_order(query_xy)
     total = len(query_xy)
     for start in range(0, total, 200_000):
@@ -1119,7 +1159,7 @@ except ImportError:
 
 if njit is not None:
     @njit(cache=True)
-    def _walk_triangles(vertices, triangles, neighbours, queries, starts):
+    def _walk_triangles(vertices, triangles, neighbours, queries, starts, tol=1e-9):
         """Walk across the edge opposite a negative barycentric coordinate."""
         for i in range(len(queries)):
             t = starts[i]
@@ -1143,11 +1183,62 @@ if njit is not None:
                 u = (dx * cy - dy * cx) / det
                 v = (bx * dy - by * dx) / det
                 w = 1.0 - u - v
-                if min(u, v, w) >= -1e-9:
+                if min(u, v, w) >= -tol:
                     starts[i] = t
                     break
                 edge = 0 if w <= min(u, v) else (1 if u <= v else 2)
                 t = neighbours[t, edge]
+
+
+def _parallel_transforms(tin):
+    """Build independent blocks with the same SciPy routine as Delaunay."""
+    workers = min(threads.count(), 8)
+    if workers < 2 or len(tin.simplices) < 80000 or getattr(tin, '_transform', True) is not None:
+        return
+    try:
+        from scipy.spatial._qhull import _get_barycentric_transforms
+        result = np.empty((len(tin.simplices), 3, 2), dtype=np.float64)
+        def fill(i):
+            rows = slice(i, i+32768)
+            result[rows] = _get_barycentric_transforms(tin.points, tin.simplices[rows],
+                                                       np.finfo(float).eps)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(fill, range(0, len(result), 32768)))
+        tin._transform = result
+    except (ImportError, TypeError, AttributeError, ValueError):
+        return
+
+
+def _reuse_transforms(previous, mesh):
+    """Reuse only exact ordered triangles on an append-only anchor list.
+
+    SciPy has no public partial transform API. Fall back to its lazy full
+    transform when internals differ or when the previous lookup needed none.
+    """
+    transforms = getattr(previous, '_transform', None)
+    if transforms is None or not hasattr(mesh, '_transform'):
+        return
+    n = len(mesh.points)
+    if n >= 2**21 or not np.array_equal(previous.points, mesh.points[:len(previous.points)]):
+        return
+    try:
+        from scipy.spatial._qhull import _get_barycentric_transforms
+        def keys(faces):
+            return (faces[:, 0].astype(np.int64) * n + faces[:, 1]) * n + faces[:, 2]
+        old = keys(previous.simplices)
+        new = keys(mesh.simplices)
+        order = np.argsort(old)
+        at = order[np.minimum(np.searchsorted(old[order], new), len(old)-1)]
+        changed = old[at] != new
+        if changed.sum() > .75 * len(new):
+            return
+        result = transforms[at]
+        if changed.any():
+            result[changed] = _get_barycentric_transforms(
+                mesh.points, mesh.simplices[changed], np.finfo(float).eps)
+        mesh._transform = result
+    except (AttributeError, ImportError, TypeError, ValueError):
+        return
 
 
 def _locate_simplices(tin, xy):
@@ -1166,6 +1257,7 @@ def _locate_simplices(tin, xy):
     _walk_triangles(tin.points, tin.simplices, tin.neighbors, xy, result)
     retry = result == -2
     if retry.any():
+        _parallel_transforms(tin)
         result[retry] = tin.find_simplex(xy[retry], tol=1e-9)
     return result
 
@@ -1207,9 +1299,7 @@ def _eval_ground_candidates(xyz, remaining_idx, tin, anchor_idx, params, one_bes
     d0 = np.linalg.norm(pts - v0, axis=1)
     d1 = np.linalg.norm(pts - v1, axis=1)
     d2 = np.linalg.norm(pts - v2, axis=1)
-    nearest = np.argmin(np.stack([d0, d1, d2], axis=1), axis=1)
-    nearest_v = verts[np.arange(len(verts)), nearest]
-    vlen = np.linalg.norm(pts - nearest_v, axis=1)
+    vlen = np.minimum(np.minimum(d0, d1), d2)
     in_plane = np.sqrt(np.maximum(vlen * vlen - abs_d * abs_d, 0.0))
     angle = np.arctan2(abs_d, np.maximum(in_plane, 1e-12))
     eff = np.full(len(angle), np.radians(float(params.iteration_angle_deg)))
@@ -1259,6 +1349,14 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
     remaining = candidate_idx[~accepted[candidate_idx]]
     rounds = 0
     cancelled = False
+    tin = None
+
+    def surface(previous, ids):
+        mesh = Delaunay(xyz[ids, :2])
+        if params.fast_tin and previous is not None:
+            _reuse_transforms(previous, mesh)
+        return mesh
+
     for rnd in range(100):
         if check_cancel():
             cancelled = True
@@ -1266,12 +1364,13 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
         if not len(remaining):
             break
         try:
-            tin = Delaunay(xyz[anchors, :2])
+            tin = surface(tin, anchors)
         except QhullError:
             try:
                 anchors = _dedupe_xy(xyz, anchors)
-                tin = Delaunay(xyz[anchors, :2])
+                tin = surface(None, anchors)
             except QhullError:
+                tin = None
                 break
         new_idx = _eval_ground_candidates(xyz, remaining, tin, anchors, params, one_best=True)
         rounds += 1
@@ -1286,7 +1385,8 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
     if (params.complete_ground_from_final_tin and not cancelled and len(remaining)
             and len(anchors) >= 3):
         try:
-            tin = Delaunay(xyz[anchors, :2])
+            if tin is None or len(tin.points) != len(anchors):
+                tin = surface(tin, anchors)
             final_idx = _eval_ground_candidates(xyz, remaining, tin, anchors, params,
                                                 one_best=False, apply_reduction=False)
             if len(final_idx):
@@ -1294,6 +1394,8 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
                 completed = int(len(final_idx))
         except QhullError:
             pass
+    if tin is not None:
+        tin.close()
     result = candidate_idx[accepted[candidate_idx]]
     stats = dict(seed_count=int(len(seed_idx)), rounds=int(rounds), completed=int(completed))
     return result, stats
@@ -1304,13 +1406,14 @@ def _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx, para
     """Run Ground per spatial tile with a context halo on multiple CPU threads."""
     xy = xyz[candidate_idx, :2]
     xmin, ymin = xy.min(axis=0); xmax, ymax = xy.max(axis=0)
-    cols = max(1, int(np.ceil(np.sqrt(max(2, workers)))))
-    rows = max(1, int(np.ceil(workers / cols)))
+    partitions = threads.machine_budget()
+    cols = max(1, int(np.ceil(np.sqrt(max(2, partitions)))))
+    rows = max(1, int(np.ceil(partitions / cols)))
     halo = max(float(params.max_building_size_m), 4.0 * float(params.iteration_distance_m),
                2.0 * float(params.edge_length_m), 5.0)
     xedges = np.linspace(xmin, xmax, cols + 1) if cols > 1 else np.array([xmin, xmax])
     yedges = np.linspace(ymin, ymax, rows + 1) if rows > 1 else np.array([ymin, ymax])
-    cand_xy = xyz[candidate_idx, :2]
+    cand_xy = xy
     accepted = np.zeros(len(xyz), dtype=bool)
     tiles = []
     for i in range(len(xedges) - 1):
@@ -1321,34 +1424,44 @@ def _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx, para
                     & (cand_xy[:, 1] >= cy0) & (cand_xy[:, 1] <= cy1))
             core_idx = candidate_idx[core]
             if len(core_idx):
-                tiles.append((core_idx, cx0 - halo, cx1 + halo, cy0 - halo, cy1 + halo))
+                tiles.append((core_idx, cx0 - halo, cy0 - halo, cx1 + halo, cy1 + halo))
+    tiles.sort(key=lambda tile: -len(tile[0]))
     if not tiles:
         return accepted
-    seed_xy = xyz[seed_source_idx, :2]
-    ground_xy = xyz[existing_ground_idx, :2]
+    def index(ids):
+        xs = xyz[ids, 0]
+        order = np.argsort(xs, kind='stable')
+        return xs[order], ids[order]
+
+    def window(data, x0, x1, y0, y1):
+        xs, ids = data
+        rows = ids[xs.searchsorted(x0):xs.searchsorted(x1, side='right')]
+        y = xyz[rows, 1]
+        return rows[(y >= y0) & (y <= y1)]
+
+    seed_data = index(seed_source_idx)
+    ground_data = index(existing_ground_idx)
 
     def run_tile(tile):
-        core_idx, ex0, ex1, ey0, ey1 = tile
-        if check_cancel():
-            return np.empty(0, dtype=np.intp)
-        exp = ((seed_xy[:, 0] >= ex0) & (seed_xy[:, 0] <= ex1)
-               & (seed_xy[:, 1] >= ey0) & (seed_xy[:, 1] <= ey1))
-        seed_local = seed_source_idx[exp]
-        gexp = ((ground_xy[:, 0] >= ex0) & (ground_xy[:, 0] <= ex1)
-                & (ground_xy[:, 1] >= ey0) & (ground_xy[:, 1] <= ey1))
-        ground_local = existing_ground_idx[gexp]
-        idx, _stats = _ground_region(xyz, core_idx, seed_local, ground_local, params, check_cancel)
-        return idx
+        core_idx, ex0, ey0, ex1, ey1 = tile
+        check_cancel()
+        seed_local = window(seed_data, ex0, ex1, ey0, ey1)
+        ground_local = window(ground_data, ex0, ex1, ey0, ey1)
+        # Renumber in original row order to preserve all tie breaks. The
+        # acceptance mask now scales with this tile, not the entire flight.
+        ids = np.unique(np.concatenate((core_idx, seed_local, ground_local)))
+        with threads.budget(1, numba=False):
+            idx, _stats = _ground_region(
+                xyz[ids], np.searchsorted(ids, core_idx), np.searchsorted(ids, seed_local),
+                np.searchsorted(ids, ground_local), params, check_cancel)
+        return ids[idx]
 
     from concurrent.futures import as_completed
     with ThreadPoolExecutor(max_workers=min(int(workers), len(tiles))) as pool:
         futures = [pool.submit(run_tile, tile) for tile in tiles]
         done = 0
         for future in as_completed(futures):
-            try:
-                idx = future.result()
-            except Exception:
-                idx = np.empty(0, dtype=np.intp)
+            idx = future.result()
             if len(idx):
                 accepted[idx] = True
             done += 1
@@ -1446,7 +1559,7 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
                                        trusted_only=(params.seed_method == 'ground_only'))
         accepted = np.zeros(len(xyz), dtype=bool)
         accepted[pts_idx[gmask]] = True
-    elif len(candidate_idx) >= 250_000 and workers > 1:
+    elif len(candidate_idx) >= 250_000 and threads.machine_budget() > 1:
         accepted = _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx,
                                  params, check_cancel, progress, workers)
     else:
@@ -1504,6 +1617,8 @@ def classify_naksha(xyz, before, *, ground, building, sources,
     the vegetation height range.  Ground is the height reference for buildings
     and vegetation; it is only changed when the Ground pass is selected.
     """
+    from .gpu_groups import usage
+    usage.points = 0
     xyz = np.asarray(xyz, dtype=float)
     before = np.asarray(before)
     if xyz.shape != (len(before), 3) or before.ndim != 1:
@@ -1877,6 +1992,8 @@ def classify_naksha(xyz, before, *, ground, building, sources,
     if tower_class is not None:
         progress(99, 'Detecting lattice transmission towers')
         eligible = set(map(int, sources)) | set(band_codes) | {0}
+        if geometric_poles:
+            eligible.update(p_from)
         eligible -= {int(ground), int(building), w_to, low_class, below_class, None}
         conductor = w_to
         if conductor is None and geometric_poles:
@@ -1953,10 +2070,13 @@ def classify_naksha(xyz, before, *, ground, building, sources,
         raise RuntimeError('Classification result contains an unexpected destination class.')
     report['changed'] = int(changed.sum())
     report['acceleration'] = acceleration_label()
+    if usage.points:
+        report['cuda_group_points'] = usage.points
+        report['acceleration'] += ' + CUDA grouping'
     if report.get('joint_roof', {}).get('vulkan_candidates'):
         report['acceleration'] += ' + Vulkan roof distance filter'
     progress(100, 'Classification complete')
-    _TIN_CACHE.clear()  # release the triangulation with the run
+    _tin_cache().clear()  # release the triangulation with the run
     return after, report
 
 

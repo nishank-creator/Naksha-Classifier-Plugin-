@@ -141,9 +141,14 @@ def detect(xyz, classes, sources, params, writable, cancel, progress):
     if not len(tall):
         return result,report
     xy = np.column_stack((tall//stride,tall%stride))
-    a,b = cKDTree(xy).query_pairs(1.5,output_type='ndarray').T
-    graph = coo_matrix((np.ones(len(a),np.uint8),(a,b)),shape=(len(tall),len(tall)))
-    count,labels = connected_components(graph,directed=False)
+    from .gpu_groups import components
+    grouped = components(np.column_stack((xy, np.zeros(len(xy)))), 1.5, cancel) if len(xy) >= 150000 else None
+    if grouped is None:
+        a,b = cKDTree(xy).query_pairs(1.5,output_type='ndarray').T
+        graph = coo_matrix((np.ones(len(a),np.uint8),(a,b)),shape=(len(tall),len(tall)))
+        count,labels = connected_components(graph,directed=False)
+    else:
+        count, labels = grouped
     report['groups'] = int(count)
     wires = None
     if params.wire_class is not None:

@@ -28,6 +28,12 @@ def _library_path():
 
 
 def _bind(dll):
+    if hasattr(dll, 'nk_sgf_recover'):
+        grid = _P(_D)
+        mask = _P(ctypes.c_uint8)
+        dll.nk_sgf_recover.argtypes = [grid, _I64, _D, _D, _D, grid, grid, grid,
+            _D, grid, mask, _I32, _I32, mask, _D, _D, _I32]
+        dll.nk_sgf_recover.restype = None
     dll.nk_refine_version.argtypes = []
     dll.nk_refine_version.restype = ctypes.c_int
     dll.nk_pca_batch.argtypes = [_P(_D), _I64, _P(_I32), _I32, _I32, _P(_D), _P(_D)]
@@ -92,6 +98,8 @@ def _bind(dll):
 def _get():
     global _DLL, _TRIED, _ERROR
     if _DLL is not None:
+        if hasattr(_DLL, "nk_set_threads"):
+            _DLL.nk_set_threads(threads.count())
         return _DLL
     with _LOCK:
         if _TRIED:
@@ -436,3 +444,27 @@ def point_segments(points, segments):
         return index, dist, second
     except Exception:
         return None
+
+
+def sgf_recover(xyz, x0, y0, inv, surf, resid, tol, bound, support, island, h, w,
+                ground, high, low):
+    dll = _get()
+    if dll is None or not hasattr(dll, 'nk_sgf_recover'):
+        return False
+    if (xyz.shape != (len(ground), 3) or ground.shape != (len(xyz),)
+            or any(a.shape != (h, w) for a in (surf, resid, tol, support, island))
+            or not ground.flags.writeable or min(h, w) < 1):
+        return False
+    if any(a.dtype != np.float64 or not a.flags.c_contiguous
+           for a in (xyz, surf, resid, tol, support)):
+        return False
+    if any(a.dtype != bool or not a.flags.c_contiguous for a in (island, ground)):
+        return False
+    def grid(a):
+        return a.ctypes.data_as(_P(_D))
+    def mask(a):
+        return a.ctypes.data_as(_P(ctypes.c_uint8))
+    dll.nk_sgf_recover(grid(xyz), len(xyz), x0, y0, inv, grid(surf), grid(resid),
+                       grid(tol), bound, grid(support), mask(island), h, w, mask(ground),
+                       high, low, threads.count())
+    return True

@@ -610,6 +610,10 @@ def _linked_components(points, radius, check_cancel, chunk=200_000):
     tile. Merging chunk by chunk gives the same components, numbered the same.
     """
     n = len(points)
+    from .gpu_groups import components
+    grouped = components(points, radius, check_cancel)
+    if grouped is not None:
+        return grouped
     tree = cKDTree(points)
     labels = np.arange(n, dtype=np.int64)      # smallest point of each component
     step = n if n <= chunk else chunk
@@ -696,7 +700,7 @@ def classify_wires_pass(xyz, before, to_class, from_classes, params, *,
                 'Choose the Ground class or switch Limit result by height off.')
         from .core import _ground_reference_points, _ground_surface_z
         ground_ref = _ground_reference_points(xyz[ground_idx])
-        gz = _ground_surface_z(ground_ref, xyz[cand_idx, :2], check_cancel=check_cancel)
+        gz = _ground_surface_z(ground_ref, xyz[cand_idx, :2], check_cancel=check_cancel, direct=True)
         valid = np.isfinite(gz)
         dz = np.where(valid, xyz[cand_idx, 2] - gz, -np.inf)
         keep = valid & (dz >= float(params.min_distance_m) - 1e-9)
@@ -950,16 +954,7 @@ def _pole_group_list(xyz, before, from_classes, params, writable, group_values,
     if len(cand) == 1:
         yield cand, pts, 'auto:0'
         return
-    tree = cKDTree(pts)
-    pairs = tree.query_pairs(r=float(params.group_distance_m), output_type='ndarray')
-    if len(pairs):
-        rows = np.concatenate([pairs[:, 0], pairs[:, 1]])
-        cols = np.concatenate([pairs[:, 1], pairs[:, 0]])
-        graph = coo_matrix((np.ones(len(rows), dtype=np.uint8), (rows, cols)),
-                           shape=(len(cand), len(cand)))
-        n_comp, labels = connected_components(graph, directed=False)
-    else:
-        n_comp, labels = len(cand), np.arange(len(cand), dtype=np.int64)
+    n_comp, labels = _linked_components(pts, float(params.group_distance_m), check_cancel)
     order = np.argsort(labels, kind='stable')
     bounds = np.searchsorted(labels[order], np.arange(n_comp + 1))
     for comp in range(n_comp):

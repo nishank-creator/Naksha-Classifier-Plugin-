@@ -13,7 +13,7 @@ def build(output=None):
     with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(root.rglob('*')):
             if (not path.is_file() or '__pycache__' in path.parts or path.name.startswith(('test_', 'debug'))
-                    or path.name == 'build_zip.py' or path.suffix in ('.pyc', '.pyo')):
+                    or path.name == 'build_zip.py' or path.suffix in ('.pyc', '.pyo', '.lib', '.exp', '.obj')):
                 continue
             info = zipfile.ZipInfo('naksha/' + path.relative_to(root).as_posix(), (2026, 12, 23, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED

@@ -198,29 +198,41 @@ class Worker(QThread):
         if self.cancelled.is_set():
             raise InterruptedError('Cancelled; no classes changed.')
 
+    def classify(self, session, emit):
+        data = session.prepare(lambda p, text: (self.check(), emit(int(p * 0.20), text)))
+        self.check()
+        before = np.array(data['classification'], copy=True)
+        options = dict(self.options)
+        polygons = options.pop('polygons', None)
+        options['scope_polygons'] = polygons
+        options['group_values'] = data.get('group')
+        if polygons is not None:
+            from gui.native_by_class import inside_any_polygon
+            writable = np.zeros(len(before), bool)
+            for start in range(0, len(before), 250_000):
+                self.check()
+                stop = start + 250_000
+                writable[start:stop] = inside_any_polygon(data['xyz'][start:stop, :2], polygons)
+            options['writable'] = writable
+        after, report = classify_naksha(
+            data['xyz'], before, check_cancel=self.check,
+            progress=lambda p, t: emit(int(20 + p * 0.75), t),
+            return_number=data.get('return_number'),
+            number_of_returns=data.get('number_of_returns'), **options)
+        return before, after, report
+
     def run(self):
         try:
-            data = self.session.prepare(lambda p, text: (self.check(), self.progress.emit(int(p * 0.20), text)))
-            self.check()
-            before = np.array(data['classification'], copy=True)
-            options = dict(self.options)
-            polygons = options.pop('polygons', None)
-            options['scope_polygons'] = polygons
-            options['group_values'] = data.get('group')
-            if polygons is not None:
-                from gui.native_by_class import inside_any_polygon
-                writable = np.zeros(len(before), bool)
-                for start in range(0, len(before), 250_000):
-                    self.check()
-                    stop = start + 250_000
-                    writable[start:stop] = inside_any_polygon(data['xyz'][start:stop, :2], polygons)
-                options['writable'] = writable
-            after, report = classify_naksha(
-                data['xyz'], before, check_cancel=self.check,
-                progress=lambda p, t: self.progress.emit(int(20 + p * 0.75), t),
-                return_number=data.get('return_number'),
-                number_of_returns=data.get('number_of_returns'), **options)
-            self.result.emit((before, after, report))
+            if getattr(self.session, 'collection', False):
+                self.result.emit(self.session.classify_collection(
+                    self.classify, self.options.get('polygons'), self.check, self.progress.emit))
+            elif isinstance(self.session, PrjFileSession):
+                from .batch import run
+                copies = run(self.paths, self.destinations, self.classify,
+                             self.check, self.progress.emit)
+                self.result.emit(dict(copies=copies))
+            else:
+                self.result.emit(self.classify(self.session, self.progress.emit))
         except Exception as exc:
             self.failed.emit(str(exc))
 
@@ -511,6 +523,10 @@ class NakshaDialog(QDialog):
         self.ground_complete = QCheckBox('Complete ground from final TIN')
         self.ground_complete.setChecked(True)
         gform.addRow('', self.ground_complete)
+        self.fast_tin = QCheckBox('Reuse unchanged TIN triangles')
+        self.fast_tin.setChecked(True)
+        self.fast_tin.setToolTip('Reuse interpolation calculations without changing tile boundaries or insertion order.')
+        gform.addRow('', self.fast_tin)
         ground_hint = QLabel('Terrain angle, iteration angle/distance, edge length and max building size apply to both methods. '
                              'Surface parameters are chosen automatically from the data.')
         ground_hint.setEnabled(False)
@@ -526,7 +542,7 @@ class NakshaDialog(QDialog):
         # Only the TIN-specific options are disabled for the default method; terrain angle,
         # iteration angle/distance, edge length, max building size and the preset keep
         # their usual meaning with both methods.
-        self._tin_widgets = [self.ground_stop, self.ground_stop_edge, self.ground_complete]
+        self._tin_widgets = [self.ground_stop, self.ground_stop_edge, self.ground_complete, self.fast_tin]
         self.ground_method.currentIndexChanged.connect(self._ground_method_changed)
         self.ground_preset.currentIndexChanged.connect(self._ground_preset_changed)
         self.sgf_advanced.toggled.connect(self._sgf_advanced_changed)
@@ -780,7 +796,7 @@ class NakshaDialog(QDialog):
                          self.ground_terrain_angle, self.ground_iteration_angle,
                          self.ground_iteration_distance, self.ground_reduce_edge,
                          self.ground_edge_length, self.ground_stop, self.ground_stop_edge,
-                         self.ground_upward, self.ground_complete,
+                         self.ground_upward, self.ground_complete, self.fast_tin,
                          self.prj_list, self.prj_reload]
         for _, _, combo, min_box, max_box in self.veg_rows:
             self.controls.extend([combo, min_box, max_box])
@@ -889,7 +905,7 @@ class NakshaDialog(QDialog):
                   self.ground_iteration_distance, self.ground_reduce_edge, self.ground_edge_length):
             w.setEnabled(editable)
         for w in self._tin_widgets:
-            w.setEnabled(not sgf and (editable or w is self.ground_complete))
+            w.setEnabled(not sgf and (editable or w in (self.ground_complete, self.fast_tin)))
 
     def _scrolled(self, widget):
         from PySide6.QtWidgets import QScrollArea, QFrame
@@ -978,6 +994,11 @@ class NakshaDialog(QDialog):
             else:
                 self.source_label.setText('Choose PRJ files below.')
                 self.source_label.setToolTip('')
+            return
+        sources = getattr(self.app, '_lnt_source_paths', None) or []
+        if len(sources) > 1:
+            self.source_label.setText(f'Loaded collection ? {len(sources)} files')
+            self.source_label.setToolTip('\n'.join(map(str, sources)))
             return
         src = getattr(self.app, '_lnt_source_path', None)
         if src:
@@ -1339,6 +1360,7 @@ class NakshaDialog(QDialog):
                 add_only_upward=bool(self.ground_upward.isChecked()),
                 adaptive_thresholds=bool(ground_defaults.get('adaptive_thresholds', False)),
                 complete_ground_from_final_tin=bool(self.ground_complete.isChecked()),
+                fast_tin=self.fast_tin.isChecked(),
             )
             scope = self.scope.currentData()
             polygons = None
@@ -1437,6 +1459,10 @@ class NakshaDialog(QDialog):
     def _begin_worker(self, fresh=True):
         self._payload = self._error = None
         self.worker = Worker(self.session, self.options, self)
+        if self._run_scope == 'prj':
+            self.worker.paths = [self.session.source, *self._prj_pending]
+            self.worker.destinations = tuple(self._destinations)
+            self._prj_pending.clear()
         self.worker.progress.connect(self.update_progress)
         self.worker.result.connect(self.receive_result)
         self.worker.failed.connect(self.receive_error)
@@ -1455,15 +1481,6 @@ class NakshaDialog(QDialog):
         self.worker.start()
 
     def update_progress(self, value, text):
-        if self._run_scope == 'prj' and self._prj_total > 0:
-            done = self._prj_done
-            total = self._prj_total
-            self.bar.setValue(int((done * 100 + value) / total))
-            source = os.path.basename(getattr(self.session, 'source', '') or '')
-            tag = (f'PRJ file {done + 1}/{total} ({source})' if total > 1
-                   else f'PRJ file ({source})')
-            self.status.setText(f'{tag}: {text}' if text else tag)
-            return
         self.bar.setValue(value)
         self.status.setText(text)
 
@@ -1490,6 +1507,20 @@ class NakshaDialog(QDialog):
             elif self._error:
                 failed = True
                 self.status.setText(self._error)
+            elif self._run_scope == 'prj' and self._payload is not None:
+                copies = self._payload['copies']
+                self._prj_results = [path for path, changed in copies]
+                self.bar.setValue(100)
+                total = sum(changed for path, changed in copies)
+                self.status.setText(f'{len(copies)} PRJ files saved, {total:,} points classified. '
+                                    + ' | '.join(self._prj_results))
+            elif self._payload is not None and getattr(self.session, 'collection', False):
+                changed = self.session.apply(None, None, self._destinations,
+                    progress=lambda v, text: self.update_progress(90 + int(v*.1), text))
+                count = self._payload['loaded_files']
+                self.bar.setValue(100)
+                self.status.setText(f'{count} loaded files processed, {changed:,} points changed. '
+                                    + ('Use Undo to revert or Save to retain edits.' if changed else ''))
             elif self._payload is not None:
                 before, after, report = self._payload
                 from inspect import signature
@@ -1549,26 +1580,8 @@ class NakshaDialog(QDialog):
                 parts.append(detail + ';')
                 parts.append(f'roof planes: {report.get("planes", 0)};')
                 parts.append(f'ground points: {report.get("vegetation_ground_points") or report.get("ground_points", 0):,}.')
-                if self._run_scope == 'prj':
-                    saved = getattr(self.session, 'output_path', None) or ''
-                    if saved:
-                        parts.append(f'Saved copy: {saved} (opening the original block loads this copy)')
-                    self._prj_results.append(saved)
-                    summary = prefix + ' '.join(parts)
-                    total = self._prj_total
-                    done = self._prj_done + 1
-                    if total > 1:
-                        source_name = os.path.basename(getattr(self.session, 'source', '') or '')
-                        if done >= total:
-                            saved_list = '; '.join(p for p in self._prj_results if p)
-                            summary = (f'All {total} PRJ files classified. Copies: {saved_list}. '
-                                       f'Last: {source_name} - {summary}')
-                        else:
-                            summary = f'PRJ file {done}/{total} ({source_name}): ' + summary
-                    self.status.setText(summary)
-                else:
-                    parts.append('Use Undo to revert; Save to retain the result.')
-                    self.status.setText(prefix + ' '.join(parts))
+                parts.append('Use Undo to revert, Save to retain the result.')
+                self.status.setText(prefix + ' '.join(parts))
         except Exception as exc:
             failed = True
             self.status.setText(str(exc))
@@ -1581,15 +1594,6 @@ class NakshaDialog(QDialog):
             except Exception as exc:
                 print(f'[Naksha] Session cleanup failed: {exc}')
             worker.deleteLater()
-            more = (self._run_scope == 'prj' and not cancelled and not failed
-                    and not self._unloading and bool(self._prj_pending)
-                    and self._payload is not None)
-            if more:
-                self._prj_done += 1
-                self.session = PrjFileSession(self.app, self._prj_pending.pop(0))
-                self.worker = None
-                self._begin_worker(fresh=False)
-                return
             self._prj_pending = []
             self.session = self.worker = self._payload = None
             self._run_scope = 'cloud'

@@ -82,13 +82,29 @@ def _candidate_peaks(xy, hag, cell=3.0, height_bin=3.0):
         for dj in range(3):
             merged |= pad[di:di + shape[0], dj:dj + shape[1]]
     peak = (top >= MIN_TOP_HAG_M) & (top >= ndimage.maximum_filter(top, size=5))
+    # A wide crossarm tip may sit slightly higher than the central lattice
+    # but lack vertical support. Retain supported near-peaks as backups.
+    near = (top >= 18.) & ~peak & (top >= ndimage.maximum_filter(top, size=5) - .20)
+    backup = []
     out = []
-    for i, j in zip(*np.nonzero(peak)):
+    for i, j in zip(*np.nonzero(peak | near)):
         levels = min(int(top[i, j] // height_bin) + 1, 62)
         filled = bin(int(merged[i, j]) & ((1 << levels) - 1)).count('1')
-        if filled >= 0.55 * levels:
-            out.append((float(top[i, j]), float(lo[0] + (i + 0.5) * cell),
+        if filled >= (0.55 if peak[i, j] else 0.80) * levels:
+            target = out if peak[i, j] else backup
+            target.append((float(top[i, j]), float(lo[0] + (i + 0.5) * cell),
                         float(lo[1] + (j + 0.5) * cell)))
+    if backup:
+        # Suppress duplicate near-peaks before doing any expensive PCA.
+        occupied = np.zeros_like(peak)
+        for _, x, y in out:
+            occupied[int((x-lo[0])/cell), int((y-lo[1])/cell)] = True
+        for item in sorted(backup, reverse=True):
+            _, x, y = item
+            i, j = int((x-lo[0])/cell), int((y-lo[1])/cell)
+            if not occupied[max(0,i-2):i+3, max(0,j-2):j+3].any():
+                out.append(item)
+                occupied[i,j] = True
     out.sort(key=lambda v: (-v[0], v[1], v[2]))
     return out
 
@@ -156,11 +172,11 @@ def _pca(points, tree, query, k):
             np.clip(values[:, 0] / big, 0.0, 1.0), axis)
 
 
-def _multiscale(voxels):
+def _multiscale(voxels, sparse=False):
     """Keep, per voxel, the scale at which it looks most like a straight member."""
     tree = cKDTree(voxels)
-    lin, scatter, axis = _pca(voxels, tree, voxels, 8)
-    lin2, scatter2, axis2 = _pca(voxels, tree, voxels, 18)
+    lin, scatter, axis = _pca(voxels, tree, voxels, 3 if sparse else 8)
+    lin2, scatter2, axis2 = _pca(voxels, tree, voxels, 5 if sparse else 18)
     better = lin2 > lin
     lin = np.where(better, lin2, lin)
     scatter = np.where(better, scatter2, scatter)
@@ -297,9 +313,9 @@ def _envelope(samples, axis_xy, z_lo, z_hi, step):
     return np.minimum.accumulate(half), step
 
 
-def _analyse(voxels, peak_xy, ground_z, spacing, voxel, rng):
+def _analyse(voxels, peak_xy, ground_z, spacing, voxel, rng, sparse=False):
     """Members of one window; returns a tower model or None."""
-    tree, lin, scatter, axis = _multiscale(voxels)
+    tree, lin, scatter, axis = _multiscale(voxels, sparse)
     linear = (lin >= 0.6) & (scatter <= 0.2)
     if linear.sum() < 60:
         return None
@@ -309,7 +325,7 @@ def _analyse(voxels, peak_xy, ground_z, spacing, voxel, rng):
     gap = float(np.clip(6.0 * spacing, 1.2, 3.0))
     result = _native.extract_segments(
         voxels, axis, linear, seeds, tolerance, np.cos(np.radians(30.0)), gap,
-        1.2, 6, 0.4, 500)
+        1.2, 4 if sparse else 6, 0.4, 500)
     if result is None:
         return None
     rows, _labels = result
@@ -558,25 +574,23 @@ def refine_towers(xyz, before, after, *, tower_class, eligible_classes, writable
     work = after.copy()
     done = []
     rng_seed = 9173
-    for number, (top, px, py) in enumerate(peaks):
+    def prepare(peak):
+        top, px, py = peak
         check_cancel()
-        progress(5 + 90 * number / max(len(peaks), 1), f'Towers: candidate {number + 1}/{len(peaks)}')
-        if any((px - ax) ** 2 + (py - ay) ** 2 <= r * r for ax, ay, r in done):
-            continue
         # Lightweight screen: enough thin linear structure in the upper part.
         screen = index.query(px, py, 12.0)
         screen = screen[hag[screen] >= max(4.0, 0.4 * top)]
         if len(screen) < 150:
-            continue
+            return None
         origin = np.array([px, py, float(np.min(xyz[rows[screen], 2]))])
         upper, _inv = _voxelize(xyz[rows[screen]] - origin, 0.3)
         if len(upper) < 100:
-            continue
+            return None
         upper_tree = cKDTree(upper)
         pick = upper[::max(1, len(upper) // 1500)]
         lin, scatter, _axis = _pca(upper, upper_tree, pick, 10)
         if np.mean((lin >= 0.65) & (scatter <= 0.15)) < 0.12:
-            continue
+            return None
         local = index.query(px, py, WINDOW_RADIUS_M)
         points = xyz[rows[local]] - origin
         ground_z = float(np.median(xyz[rows[local], 2] - hag[local])) - origin[2]
@@ -589,48 +603,85 @@ def refine_towers(xyz, before, after, *, tower_class, eligible_classes, writable
             voxels, _inv = _voxelize(points, voxel)
         model = _analyse(voxels, (0.0, 0.0), ground_z, spacing, voxel,
                          np.random.default_rng(rng_seed))
+        if model is None and top >= 18.0 and len(voxels) <= 4000:
+            # Shorter PCA neighborhoods separate sparse braces at junctions.
+            # Keep all structure, symmetry and conductor rejection tests.
+            check_cancel()
+            voxel = .32  # merge repeated returns at brace junctions
+            voxels, _inv = _voxelize(points, voxel)
+            model = _analyse(voxels, (0., 0.), ground_z, spacing, voxel,
+                             np.random.default_rng(rng_seed), sparse=True)
+            if model is not None:
+                model['summary']['sparse_fit'] = True
         if model is None:
-            continue
-        centre = model['axis_xy']
-        segments = model['rows'][:, :6]
-        extent = float(max(np.linalg.norm(segments[:, :2] - centre, axis=1).max(),
-                           np.linalg.norm(segments[:, 3:5] - centre, axis=1).max()))
-        world = centre + origin[:2]
-        if any((world[0] - ax) ** 2 + (world[1] - ay) ** 2 <= 36.0 for ax, ay, _r in done):
-            continue
-        done.append((float(world[0]), float(world[1]), float(model['half'].max() + 3.0)))
+            return None
+        return model, origin, spacing, voxel, points, local
 
-        model = _complete_members(model, float(np.clip(6.0 * spacing, 1.2, 3.0)),
-                                  np.random.default_rng(rng_seed + 1))
-        segments = model['rows'][:, :6]
-        accept, dist, conductor_dist = _recover(model, points)
-        global_rows = rows[local]
-        current = work[global_rows]
-        # Existing conductors stay conductors.
-        if wire_class is not None:
-            accept &= before[global_rows] != wire_class
-        take = accept & (current != tower_class)
-        report['recovered'] += int(take.sum())
-        if wire_class is not None:
-            report['from_wire'] += int((take & (current == wire_class)).sum())
-        work[global_rows[take]] = tower_class
-        # A lattice tower is not a cylindrical pole: undo pole labels off the members.
-        pole_set = [int(c) for c in pole_classes if int(c) != tower_class]
-        if pole_set and restore is not None:
-            which = np.clip(((points[:, 2] - model['z_lo']) / model['step']).astype(int),
-                            0, len(model['half']) - 1)
-            footprint = ((np.linalg.norm(points[:, :2] - centre, axis=1) <= model['half'][which] + 0.5)
-                         & (points[:, 2] <= model['z_hi'] + 0.5))
-            back = footprint & ~accept & np.isin(current, pole_set) & (restore[global_rows] != current)
-            work[global_rows[back]] = restore[global_rows[back]]
-            report['pole_restored'] += int(back.sum())
-        summary = dict(model['summary'])
-        summary.update(axis=[float(world[0]), float(world[1])],
-                       z_range=[float(model['z_lo'] + origin[2]), float(model['z_hi'] + origin[2])],
-                       extent_m=extent, voxel_m=voxel, spacing_m=spacing,
-                       tower_points=int(accept.sum()))
-        report['items'].append(summary)
-        report['towers'] += 1
+    # Independent geometry fits may overlap. Commit results in peak order so
+    # duplicate suppression and point ownership remain deterministic.
+    from concurrent.futures import ThreadPoolExecutor
+    cpu = threads.count()
+    workers = min(3, max(1, cpu // 4), max(1, len(peaks)))
+    def fit(peak):
+        with threads.budget(cpu // workers, numba=False):
+            return prepare(peak)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {}
+        for number, (top, px, py) in enumerate(peaks):
+            check_cancel()
+            progress(5 + 90 * number / max(len(peaks), 1), f'Towers: candidate {number + 1}/{len(peaks)}')
+            for j in range(number, min(number + workers, len(peaks))):
+                if j not in pending:
+                    pending[j] = pool.submit(fit, peaks[j])
+            task = pending.pop(number)
+            if any((px - ax) ** 2 + (py - ay) ** 2 <= r * r for ax, ay, r in done):
+                task.cancel()
+                continue
+            result = task.result()
+            if result is None:
+                continue
+            model, origin, spacing, voxel, points, local = result
+            centre = model['axis_xy']
+            segments = model['rows'][:, :6]
+            extent = float(max(np.linalg.norm(segments[:, :2] - centre, axis=1).max(),
+                               np.linalg.norm(segments[:, 3:5] - centre, axis=1).max()))
+            world = centre + origin[:2]
+            if any((world[0] - ax) ** 2 + (world[1] - ay) ** 2 <= 36.0 for ax, ay, _r in done):
+                continue
+            done.append((float(world[0]), float(world[1]), float(model['half'].max() + 3.0)))
+
+            model = _complete_members(model, float(np.clip(6.0 * spacing, 1.2, 3.0)),
+                                      np.random.default_rng(rng_seed + 1))
+            segments = model['rows'][:, :6]
+            accept, dist, conductor_dist = _recover(model, points)
+            global_rows = rows[local]
+            current = work[global_rows]
+            # Existing conductors stay conductors.
+            if wire_class is not None:
+                accept &= before[global_rows] != wire_class
+            take = accept & (current != tower_class)
+            report['recovered'] += int(take.sum())
+            if wire_class is not None:
+                report['from_wire'] += int((take & (current == wire_class)).sum())
+            work[global_rows[take]] = tower_class
+            # A lattice tower is not a cylindrical pole: undo pole labels off the members.
+            pole_set = [int(c) for c in pole_classes if int(c) != tower_class]
+            if pole_set and restore is not None:
+                which = np.clip(((points[:, 2] - model['z_lo']) / model['step']).astype(int),
+                                0, len(model['half']) - 1)
+                footprint = ((np.linalg.norm(points[:, :2] - centre, axis=1) <= model['half'][which] + 0.5)
+                             & (points[:, 2] <= model['z_hi'] + 0.5))
+                back = footprint & ~accept & np.isin(current, pole_set) & (restore[global_rows] != current)
+                work[global_rows[back]] = restore[global_rows[back]]
+                report['pole_restored'] += int(back.sum())
+            summary = dict(model['summary'])
+            summary.update(axis=[float(world[0]), float(world[1])],
+                           z_range=[float(model['z_lo'] + origin[2]), float(model['z_hi'] + origin[2])],
+                           extent_m=extent, voxel_m=voxel, spacing_m=spacing,
+                           tower_points=int(accept.sum()))
+            report['items'].append(summary)
+            report['towers'] += 1
     report['changed'] = int(np.count_nonzero(work != after))
     report['seconds'] = time.perf_counter() - started
     progress(100, f'Towers: {report["towers"]} detected, {report["changed"]:,} class changes')

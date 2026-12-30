@@ -74,13 +74,13 @@ def _seeds(local, hag, wire_tree):
     key = (ij[:, 0] << 32) + ij[:, 1]
     level = np.floor(hag / SLICE_M).astype(np.int64)
     # One integer per (column, slice): far faster than unique over two columns.
-    columns, column = np.unique(key, return_inverse=True)
-    low = int(level.min()) if len(level) else 0
-    levels = (int(level.max()) - low + 1) if len(level) else 1
-    pairs = np.sort(column.reshape(-1) * levels + (level - low))
-    pairs = pairs[np.r_[True, pairs[1:] != pairs[:-1]]] if len(pairs) else pairs
-    cells = columns
-    count = np.bincount(pairs // levels, minlength=len(columns))
+    # One spatial sort counts occupied slices in each column.
+    order = np.lexsort((level, key))
+    key, level = key[order], level[order]
+    changed = key[1:] != key[:-1]
+    starts = np.flatnonzero(np.r_[True, changed])
+    cells = key[starts]
+    count = np.add.reduceat(np.r_[True, changed | (level[1:] != level[:-1])], starts)
     centre = (np.column_stack([cells >> 32, cells & 0xffffffff]) + 0.5) * CELL_M
     near_wire = np.zeros(len(cells), bool)
     if wire_tree is not None:
@@ -107,10 +107,11 @@ def _standing_clear(local, hag, seeds, check_cancel):
     A shaft needs a clear ring along part of its length; a column inside foliage
     has none, and fitting it one at a time was almost all of the stage's time.
     """
-    levels = 90
+    levels = max(90, int(hag.max() / SLICE_M) + 1)
+    stride = 512 if levels > 128 else 128
     ij = np.floor(local[:, :2] / CELL_M).astype(np.int64)
     level = np.clip((hag / SLICE_M).astype(np.int64), 0, levels - 1)
-    table, count = np.unique(((ij[:, 0] << 32) + ij[:, 1]) * 128 + level, return_counts=True)
+    table, count = np.unique(((ij[:, 0] << 32) + ij[:, 1]) * stride + level, return_counts=True)
     home = np.floor(seeds / CELL_M).astype(np.int64)
     from . import native_kernels
     check_cancel()
@@ -129,7 +130,7 @@ def _standing_clear(local, hag, seeds, check_cancel):
                 if away == 2:                       # leave a band for wide shafts
                     continue
                 cell = ((part[:, 0] + dx) << 32) + (part[:, 1] + dy)
-                key = (cell * 128)[:, None] + np.arange(levels)
+                key = (cell * stride)[:, None] + np.arange(levels)
                 at = np.minimum(np.searchsorted(table, key), len(table) - 1)
                 found = np.where(table[at] == key, count[at], 0)
                 if away < 2:
@@ -166,8 +167,8 @@ def _axis(points, hag, seed_xy, rng):
     dx = points[:, 0][:, None] - (a[:, 0][None, :] + slope[:, 0][None, :] * dz)
     dy = points[:, 1][:, None] - (a[:, 1][None, :] + slope[:, 1][None, :] * dz)
     hit = dx * dx + dy * dy <= 0.3 ** 2
-    level = np.clip((hag / SLICE_M).astype(np.int64), 0, 99)
-    occupied = np.zeros((100, len(a)), bool)
+    level = (hag / SLICE_M).astype(np.int64)
+    occupied = np.zeros((int(level.max()) + 1, len(a)), bool)
     rows, cols = np.nonzero(hit)
     occupied[level[rows], cols] = True
     # Among equally tall lines prefer the one with the least clutter around it.
@@ -263,7 +264,7 @@ def refine_poles(xyz, before, after, *, pole_class, eligible_classes, writable=N
     progress(3, 'Poles: height above ground')
     ground_rows = np.flatnonzero(finite & ((after == ground_class) | (before == ground_class)))
     hag = _height_above_ground(xyz, rows, ground_rows, cell=2.0)
-    keep = (hag >= 0.4) & (hag <= 45.0)
+    keep = (hag >= 0.4) & (hag <= 150.0)
     rows, hag = rows[keep], hag[keep]
     if len(rows) < 50:
         return after, report
@@ -293,6 +294,7 @@ def refine_poles(xyz, before, after, *, pole_class, eligible_classes, writable=N
     taken = np.zeros(len(rows), bool)
     accepted = np.empty((0, 2))
 
+    highest = float(hag.max())
     for number, seed in enumerate(seeds):
         if number % 200 == 0:
             check_cancel()
@@ -317,6 +319,22 @@ def refine_poles(xyz, before, after, *, pole_class, eligible_classes, writable=N
         if len(filled) < 0.6 * MIN_HEIGHT_M / SLICE_M:
             continue
         axis = _recentre(local[near], hag[near], axis, width)
+        # The original seed cylinder clips leaning shafts. Follow the fitted
+        # axis through overlapping grid windows, retaining the clutter ring.
+        tilt = np.linalg.norm(axis[2])
+        if (highest > 12 and tilt * highest > SEARCH_M * .5
+                and np.any(r <= width) and np.ptp(hag[near][r <= width]) >= 4.0):
+            base = float(np.median(local[near, 2] - hag[near]))
+            steps = int(np.ceil(highest * tilt / SEARCH_M))
+            parts = [near]
+            for z in np.linspace(base, base + highest, steps + 1):
+                centre = axis[0] + axis[2] * (z - axis[1])
+                parts.append(grid.gather(centre, SEARCH_M * 1.5))
+            expanded = np.unique(np.concatenate(parts))
+            near = expanded[_radial(local[expanded], axis) <= SEARCH_M]
+            if len(near) < 20:
+                continue
+            axis = _recentre(local[near], hag[near], axis, width)
         r = _radial(local[near], axis)
         width = shaft_width(r, hag[near])
         radius = float(np.median(r[r <= width])) if np.any(r <= width) else width

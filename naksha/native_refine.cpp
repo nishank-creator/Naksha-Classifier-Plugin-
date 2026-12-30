@@ -20,7 +20,7 @@
 #endif
 
 // Thread budget set by the host; 0 keeps the OpenMP default.
-static int g_nk_threads = 0;
+static thread_local int g_nk_threads = 0;
 static inline int nk_team() { return g_nk_threads > 0 ? g_nk_threads : omp_get_max_threads(); }
 NK_REFINE_API void nk_set_threads(int n) { g_nk_threads = n > 0 ? n : 0; }
 
@@ -1003,16 +1003,16 @@ NK_REFINE_API int nk_local_tin(int64_t n, const double* q, const int64_t* self_i
 NK_REFINE_API int nk_standing_clear(const int64_t* table, const int64_t* count, int64_t n_table,
                                     const int64_t* home, int64_t n_seeds, int32_t levels,
                                     int32_t* out_clear) {
-    if (!table || !count || !home || !out_clear || levels <= 0 || levels > 128) return -1;
+    if (!table || !count || !home || !out_clear || levels <= 0 || levels > 512) return -1;
     #pragma omp parallel for schedule(dynamic, 16) num_threads(nk_team())
     for (int64_t s = 0; s < n_seeds; ++s) {
-        int64_t core[128] = {0}, around[128] = {0};
+        int64_t core[512] = {0}, around[512] = {0};
         for (int dx = -4; dx <= 4; ++dx) {
             for (int dy = -4; dy <= 4; ++dy) {
                 const int away = std::max(std::abs(dx), std::abs(dy));
                 if (away == 2) continue;  // leave a band for wide shafts
                 const int64_t cell = (int64_t(uint64_t(home[s * 2] + dx) << 32)) + (home[s * 2 + 1] + dy);
-                const int64_t first = cell * 128;
+                const int64_t first = cell * (levels > 128 ? 512 : 128);
                 int64_t* into = away < 2 ? core : around;
                 for (const int64_t* it = std::lower_bound(table, table + n_table, first);
                      it != table + n_table && *it < first + levels; ++it)
@@ -1099,4 +1099,36 @@ NK_REFINE_API int nk_merge_pairs(int64_t* labels, int64_t n, const int64_t* a, c
     }
     for (int64_t i = 0; i < n; ++i) labels[i] = root_of(parent, int32_t(i));
     return 0;
+}
+
+
+// Same bilinear interpolation, half-to-even cell rounding and residual
+// bounds as the Python/Numba SGF recovery pass. One writer per point.
+namespace {
+inline double sample_grid(const double* a, double x, double y, int w, int h) {
+    int i = int(std::floor(x)), j = int(std::floor(y));
+    const double u = x-i, v = y-j;
+    const int left = std::max(0,std::min(i,w-1)), right = std::max(0,std::min(i+1,w-1));
+    const double* lo = a + int64_t(std::max(0,std::min(j,h-1)))*w;
+    const double* hi = a + int64_t(std::max(0,std::min(j+1,h-1)))*w;
+    return (lo[left]*(1-u)+lo[right]*u)*(1-v)+(hi[left]*(1-u)+hi[right]*u)*v;
+}
+}
+NK_REFINE_API void nk_sgf_recover(const double* xyz, int64_t n, double x0, double y0,
+    double inv, const double* surf, const double* resid, const double* tol,
+    double bound, const double* support, const uint8_t* island, int h, int w,
+    uint8_t* ground, double high, double low, int workers) {
+    #pragma omp parallel for schedule(static) num_threads(workers) if(n >= 16000)
+    for (int64_t i=0;i<n;++i) {
+        if (ground[i]) continue;
+        const double x=(xyz[3*i]-x0)*inv-.5, y=(xyz[3*i+1]-y0)*inv-.5;
+        const double r=xyz[3*i+2]-sample_grid(surf,x,y,w,h);
+        if (r>high || r < -low) continue;
+        const int cx=std::max(0,std::min(int(std::nearbyint(x)),w-1));
+        const int cy=std::max(0,std::min(int(std::nearbyint(y)),h-1));
+        const int64_t cell=int64_t(cy)*w+cx;
+        if (island[cell] || support[cell]<3.) continue;
+        const double shift=std::max(-bound,std::min(bound,sample_grid(resid,x,y,w,h)));
+        if (std::abs(r-shift)<=sample_grid(tol,x,y,w,h)) ground[i]=1;
+    }
 }

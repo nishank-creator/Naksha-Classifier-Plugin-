@@ -4,6 +4,10 @@ NAKSHA_PLUGIN_CPU_PERCENT changes the share (1-100). NAKSHA_PLUGIN_CPU_THREADS o
 NAKSHA_PLUGIN_THREADS sets an exact count and takes precedence.
 """
 import os
+import threading
+from contextlib import contextmanager
+
+_local = threading.local()
 
 DEFAULT_PERCENT = 80
 
@@ -26,7 +30,27 @@ def _env_number(name):
     return int(raw) if raw.isdigit() and int(raw) >= 1 else None
 
 
+@contextmanager
+def budget(size, numba=True):
+    previous = getattr(_local, 'size', None)
+    _local.size = max(1, size)
+    try:
+        if numba:
+            limit_numba()
+        yield
+    finally:
+        _local.size = previous
+        if numba:
+            limit_numba()
+
+
 def count():
+    if getattr(_local, 'size', None) is not None:
+        return _local.size
+    return machine_budget()
+
+
+def machine_budget():
     for name in ('NAKSHA_PLUGIN_CPU_THREADS', 'NAKSHA_PLUGIN_THREADS'):
         exact = _env_number(name)
         if exact:
