@@ -1209,6 +1209,27 @@ def _parallel_transforms(tin):
         return
 
 
+if njit is not None:
+    @njit(cache=True, nogil=True)
+    def _matching_faces(old, new, n):
+        """Index ordered faces by first vertex, without sorting both meshes."""
+        head = np.full(n, -1, dtype=np.int32)
+        link = np.empty(len(old), dtype=np.int32)
+        for j in range(len(old)):
+            a = old[j, 0]
+            link[j] = head[a]
+            head[a] = j
+        matches = np.full(len(new), -1, dtype=np.int32)
+        for i in range(len(new)):
+            j = head[new[i, 0]]
+            while j >= 0:
+                if old[j, 1] == new[i, 1] and old[j, 2] == new[i, 2]:
+                    matches[i] = j
+                    break
+                j = link[j]
+        return matches
+
+
 def _reuse_transforms(previous, mesh):
     """Reuse only exact ordered triangles on an append-only anchor list.
 
@@ -1223,14 +1244,11 @@ def _reuse_transforms(previous, mesh):
         return
     try:
         from scipy.spatial._qhull import _get_barycentric_transforms
-        def keys(faces):
-            return (faces[:, 0].astype(np.int64) * n + faces[:, 1]) * n + faces[:, 2]
-        old = keys(previous.simplices)
-        new = keys(mesh.simplices)
-        order = np.argsort(old)
-        at = order[np.minimum(np.searchsorted(old[order], new), len(old)-1)]
-        changed = old[at] != new
-        if changed.sum() > .75 * len(new):
+        if njit is None or not len(previous.simplices):
+            return
+        at = _matching_faces(previous.simplices, mesh.simplices, n)
+        changed = at < 0
+        if changed.sum() > .75 * len(at):
             return
         result = transforms[at]
         if changed.any():
@@ -1241,12 +1259,40 @@ def _reuse_transforms(previous, mesh):
         return
 
 
+def _search_faces(tin, points, workers):
+    """Parallelize long Qhull walks while retaining serial boundary choices.
+
+    find_simplex starts a query at the previous result. Repeat a short
+    prefix and confirm that both walks agree at each block boundary.
+    """
+    n = len(points)
+    count = min(workers, n // 2048)
+    if count < 2:
+        return tin.find_simplex(points, tol=1e-9)
+    # Initialize lazy arrays before concurrent read-only calls.
+    _ = tin.transform
+    bounds = np.linspace(0, n, count + 1, dtype=int)
+    def search(i):
+        start = max(0, bounds[i]-8)
+        return tin.find_simplex(points[start:bounds[i+1]], tol=1e-9)
+    with ThreadPoolExecutor(max_workers=count) as pool:
+        blocks = list(pool.map(search, range(count)))
+    out = np.empty(n, dtype=np.int32)
+    for i, block in enumerate(blocks):
+        start, stop = bounds[i:i+2]
+        if i and (out[start-1] < 0 or block[7] != out[start-1]):
+            return tin.find_simplex(points, tol=1e-9)
+        out[start:stop] = block[-(stop-start):]
+    return out
+
+
 def _locate_simplices(tin, xy):
     if njit is None:
         return tin.find_simplex(xy, tol=1e-9)
     # Start at a triangle incident to the nearest vertex. Unlike a fixed
     # number of nearest centroids this also handles narrow triangles.
-    nearest = cKDTree(tin.points).query(xy, workers=1)[1]
+    workers = threads.count() if len(xy) >= 32000 else 1
+    nearest = cKDTree(tin.points).query(xy, workers=workers)[1]
     # Qhull can omit coincident vertices. Build only valid triangle IDs
     # and let find_simplex handle queries nearest an omitted vertex.
     incident = np.full(len(tin.points), -2, dtype=np.int32)
@@ -1258,22 +1304,28 @@ def _locate_simplices(tin, xy):
     retry = result == -2
     if retry.any():
         _parallel_transforms(tin)
-        result[retry] = tin.find_simplex(xy[retry], tol=1e-9)
+        result[retry] = _search_faces(tin, xy[retry], workers)
     return result
 
 
 def _eval_ground_candidates(xyz, remaining_idx, tin, anchor_idx, params, one_best,
-                            apply_reduction=True):
+                            apply_reduction=True, located=None):
     """Apply the acceptance tests to candidate points."""
-    xy = xyz[remaining_idx, :2]
-    # Centroid proximity cannot guarantee containment for thin triangles.
-    s_all = _locate_simplices(tin, xy)
-    inside = np.flatnonzero(s_all >= 0)
-    if not len(inside):
-        return np.empty(0, dtype=np.intp)
-    s = s_all[inside]
-    q_idx = remaining_idx[inside]
-    verts = xyz[anchor_idx[tin.simplices[s]]]
+    if located is None:
+        xy = xyz[remaining_idx, :2]
+        s_all = _locate_simplices(tin, xy)
+        inside = np.flatnonzero(s_all >= 0)
+        if not len(inside):
+            return np.empty(0, dtype=np.intp)
+        s = s_all[inside]
+        q_idx = remaining_idx[inside]
+        verts = xyz[anchor_idx[tin.simplices[s]]]
+    else:
+        q_idx = np.flatnonzero(located >= 0)
+        if not len(q_idx):
+            return q_idx
+        s = located[q_idx]
+        verts = xyz[tin.simplices[s]]
     v0 = verts[:, 0]; v1 = verts[:, 1]; v2 = verts[:, 2]
     normal = np.cross(v1 - v0, v2 - v0)
     nlen = np.linalg.norm(normal, axis=1)
@@ -1296,6 +1348,14 @@ def _eval_ground_candidates(xyz, remaining_idx, tin, anchor_idx, params, one_bes
         # The point on the triangle plane directly under/over the candidate.
         plane_z = pts[:, 2] - d_perp
         ok &= (pts[:, 2] - plane_z) >= 0.0
+    # On later rounds most remaining candidates already failed slope or
+    # distance. Compute vertex angles only for possible insertions.
+    if np.count_nonzero(ok) < len(ok) // 2:
+        if not ok.any():
+            return np.empty(0, dtype=np.intp)
+        pts, v0, v1, v2 = pts[ok], v0[ok], v1[ok], v2[ok]
+        s, q_idx, abs_d, max_edge = s[ok], q_idx[ok], abs_d[ok], max_edge[ok]
+        ok = np.ones(len(s), dtype=bool)
     d0 = np.linalg.norm(pts - v0, axis=1)
     d1 = np.linalg.norm(pts - v1, axis=1)
     d2 = np.linalg.norm(pts - v2, axis=1)
@@ -1343,6 +1403,15 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
     seed_idx = _dedupe_xy(xyz, seed_idx)
     if len(seed_idx) < 3:
         return np.empty(0, dtype=np.intp), dict(seed_count=int(len(seed_idx)), rounds=0, completed=0)
+    if params.fast_tin and len(candidate_idx) >= 4096:
+        from .ground_mesh import Ambiguous, densify
+        try:
+            return densify(xyz, candidate_idx, seed_idx, params, check_cancel, progress,
+                           threads.count(), _eval_ground_candidates)
+        except Ambiguous:
+            # Discard the entire attempt, including its provisional labels.
+            # Restart from the original seeds with the original tie rules.
+            pass
     accepted[seed_idx] = True
     anchors = seed_idx
     # Only source candidates inside this region are inserted during rounds.
@@ -1402,7 +1471,7 @@ def _ground_region(xyz, candidate_idx, seed_source_idx, existing_ground_idx, par
 
 
 def _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx, params,
-                  check_cancel, progress, workers):
+                  check_cancel, progress, workers, stats=None):
     """Run Ground per spatial tile with a context halo on multiple CPU threads."""
     xy = xyz[candidate_idx, :2]
     xmin, ymin = xy.min(axis=0); xmax, ymax = xy.max(axis=0)
@@ -1454,14 +1523,20 @@ def _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx, para
             idx, _stats = _ground_region(
                 xyz[ids], np.searchsorted(ids, core_idx), np.searchsorted(ids, seed_local),
                 np.searchsorted(ids, ground_local), params, check_cancel)
-        return ids[idx]
+        return ids[idx], bool(_stats.get('persistent_mesh'))
 
+    if stats is not None:
+        stats.update(tiles=len(tiles), persistent_tiles=0)
     from concurrent.futures import as_completed
     with ThreadPoolExecutor(max_workers=min(int(workers), len(tiles))) as pool:
         futures = [pool.submit(run_tile, tile) for tile in tiles]
         done = 0
         for future in as_completed(futures):
-            idx = future.result()
+            idx, native = future.result()
+            if stats is not None:
+                stats['persistent_tiles'] += int(native)
+            # Exact seam coordinates are in both closed tile cores. Match
+            # the previous union rule, regardless of completion order.
             if len(idx):
                 accepted[idx] = True
             done += 1
@@ -1559,16 +1634,27 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
                                        trusted_only=(params.seed_method == 'ground_only'))
         accepted = np.zeros(len(xyz), dtype=bool)
         accepted[pts_idx[gmask]] = True
-    elif len(candidate_idx) >= 250_000 and threads.machine_budget() > 1:
-        accepted = _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx,
-                                 params, check_cancel, progress, workers)
     else:
-        progress(2, 'Building ground seed TIN')
-        acc_idx, stats = _ground_region(xyz, candidate_idx, seed_source_idx,
-                                        existing_ground_idx, params, check_cancel, progress)
-        accepted = np.zeros(len(xyz), dtype=bool)
-        if len(acc_idx):
-            accepted[acc_idx] = True
+        from contextlib import nullcontext
+        scope = nullcontext()
+        if params.fast_tin:
+            try:
+                from gui.ground_ptd_incremental import blas_single_thread
+            except ImportError:
+                pass
+            else:
+                scope = blas_single_thread()
+        with scope:
+            if len(candidate_idx) >= 250_000 and threads.machine_budget() > 1:
+                accepted = _ground_tiled(xyz, candidate_idx, seed_source_idx, existing_ground_idx,
+                                         params, check_cancel, progress, workers, stats)
+            else:
+                progress(2, 'Building ground seed TIN')
+                acc_idx, stats = _ground_region(xyz, candidate_idx, seed_source_idx,
+                                                existing_ground_idx, params, check_cancel, progress)
+                accepted = np.zeros(len(xyz), dtype=bool)
+                if len(acc_idx):
+                    accepted[acc_idx] = True
     trimmed = 0
     if params.method == 'sgf' and os.environ.get('NAKSHA_PLUGIN_GROUND_TRIM', '1') != '0':
         ground_idx = np.flatnonzero(accepted)
