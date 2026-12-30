@@ -7,6 +7,10 @@ def view_native_missing(view):
     return getattr(view, 'native', None) is None
 
 
+class NoFencePoints(ValueError):
+    """A file has no points inside the selected fences."""
+
+
 class Session:
     def __init__(self, app):
         from gui.lnt_ai_bridge import LntAiBridge, active_bridge
@@ -22,6 +26,7 @@ class Session:
         self.collection = is_collection(self.path)
         self.member = None
         self.pending = None
+        self.fences = None  # set by the dialog for a Selected fences run
         self.source = getattr(app, '_lnt_source_path', None)
         if not self.collection and (not self.source or not os.path.isfile(self.source)
                 or os.path.splitext(self.source)[1].lower() not in ('.las', '.laz')):
@@ -47,8 +52,9 @@ class Session:
         for i, member in enumerate(members):
             check()
             self.source = member['source']
-            # Keep full-file context for terrain and clip writes in Worker.classify.
-            self.member = dict(member, polygons=None)
+            # The host reads only the leaves at the fences plus nearby context;
+            # Worker.classify clips writes to the fence itself.
+            self.member = dict(member, polygons=polygons)
             size = int(member['total'])
             tag = f"{i+1}/{len(members)} {os.path.basename(self.source)}"
             def progress(value, text):
@@ -63,6 +69,8 @@ class Session:
                     nodes, local = self.bridge.identity(mask)
                     edits.append((nodes, local, self.bridge.on_disk[mask], after[mask]))
                 del before, after, mask, report
+            except NoFencePoints:
+                continue
             except InterruptedError:
                 raise
             except Exception as exc:
@@ -81,13 +89,21 @@ class Session:
         if self.collection:
             self.dataset = self.bridge.prepare(self.source, progress, member=self.member,
                                                flush_store=False)
-            return self.dataset
+            return self._require_points()
         # Member reads stream LAS chunks instead of retaining a LasData object.
         from gui.lnt_class_counts import read_directory
         _, entries = read_directory(self.path)
-        self.dataset = self.bridge.prepare(self.source, progress,
-            member={'lnt': self.path, 'source': self.source,
-                    'nodes': np.arange(len(entries), dtype=np.uint32)}, flush_store=False)
+        member = {'lnt': self.path, 'source': self.source,
+                  'nodes': np.arange(len(entries), dtype=np.uint32)}
+        if self.fences:
+            member['polygons'] = self.fences
+        self.dataset = self.bridge.prepare(self.source, progress, member=member,
+                                           flush_store=False)
+        return self._require_points()
+
+    def _require_points(self):
+        if self.dataset is None:
+            raise NoFencePoints('No points lie inside the selected fences.')
         return self.dataset
 
     def apply(self, before, after, destinations, progress=None):

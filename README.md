@@ -40,6 +40,10 @@ Other behaviour:
 3. Tick the passes you want and set the source and destination classes.
 4. Run, then check the result on a small area before processing production data.
 
+**Selected fences:** click **Pick in view (hover + click)**, hover over a fence in the top view to highlight it and click to select it. Only the area around the fences is loaded, and only points inside them are changed.
+
+**Ground gaps:** **Fill gaps up to (m)** (default 0.30) also classifies source-class points this close above the finished ground surface. Use 0.10 to take less low vegetation, or 0 to turn it off. Tick only the source classes that may become ground.
+
 For large or bundled power lines, set **Line type** on the Wires tab to **Transmission**. It widens the wire spacing and tolerance, so check the result near trees.
 
 ## Rebuilding the native library

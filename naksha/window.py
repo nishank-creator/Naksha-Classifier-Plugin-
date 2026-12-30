@@ -278,6 +278,12 @@ class NakshaDialog(QDialog):
         self.scope.setToolTip('Entire loaded cloud, selected fences, or selected files '
                               'inside the PRJ loaded in the PRJ Window.')
         self.scope.currentIndexChanged.connect(self._scope_changed)
+        self._picker = None
+        self._picked = None  # (cloud path, fence polygons) picked in the view
+        self.pick_button = QPushButton('Pick in view (hover + click)')
+        self.pick_button.setAutoDefault(False)
+        self.pick_button.setVisible(False)
+        self.pick_button.clicked.connect(self._pick_fences)
         self.run_low = QCheckBox('Low points')
         self.run_low.setChecked(False)
         self.run_below = QCheckBox('Below surface')
@@ -303,6 +309,7 @@ class NakshaDialog(QDialog):
             grid.addWidget(label,0,col)
             grid.addWidget(field,1,col)
             grid.setColumnStretch(col,1)
+        grid.addWidget(self.pick_button, 2, 0)
         main.addLayout(grid)
         inputs = QHBoxLayout()
         source_box = QGroupBox('Source classes')
@@ -523,6 +530,11 @@ class NakshaDialog(QDialog):
         self.ground_complete = QCheckBox('Complete ground from final TIN')
         self.ground_complete.setChecked(True)
         gform.addRow('', self.ground_complete)
+        self.ground_gap_fill = self.spin(0.0, 2.0, 0.30, 0.01, 2)
+        self.ground_gap_fill.setToolTip('Also classify points this close above the finished ground '
+                                        'surface, removing unclassified specks. 0 = off. Larger values '
+                                        'take more low vegetation.')
+        gform.addRow('Fill gaps up to (m)', self.ground_gap_fill)
         self.fast_tin = QCheckBox('Reuse unchanged TIN triangles')
         self.fast_tin.setChecked(True)
         self.fast_tin.setToolTip('Reuse interpolation calculations without changing tile boundaries or insertion order.')
@@ -547,6 +559,8 @@ class NakshaDialog(QDialog):
         self.ground_preset.currentIndexChanged.connect(self._ground_preset_changed)
         self.sgf_advanced.toggled.connect(self._sgf_advanced_changed)
         self.sgf_manual.toggled.connect(self._sgf_override_changed)
+        # Default to the settings that leave the fewest holes in the ground.
+        self.ground_preset.setCurrentIndex(self.ground_preset.findData('naksha_macro'))
         for cb, _ in self.sgf_override_rows:
             cb.toggled.connect(self._sgf_override_changed)
         self._ground_method_changed()
@@ -797,10 +811,12 @@ class NakshaDialog(QDialog):
                          self.ground_iteration_distance, self.ground_reduce_edge,
                          self.ground_edge_length, self.ground_stop, self.ground_stop_edge,
                          self.ground_upward, self.ground_complete, self.fast_tin,
+                         self.ground_gap_fill,
                          self.prj_list, self.prj_reload]
         for _, _, combo, min_box, max_box in self.veg_rows:
             self.controls.extend([combo, min_box, max_box])
         self.controls.extend([self.prj_all,self.prj_clear,self.p_method,self.pole_to,self.pole_wire])
+        self.controls.append(self.pick_button)
         self.refresh_classes()
         dialog_ui.configure(self)
 
@@ -960,8 +976,50 @@ class NakshaDialog(QDialog):
         box.setDecimals(decimals)
         return box
 
+    def _cloud_path(self):
+        return getattr(getattr(self.app, '_lnt_main_view', None), 'lnt_path', None)
+
+    def _picked_polygons(self):
+        if self._picked and self._picked[0] == self._cloud_path():
+            return self._picked[1]
+        return None
+
+    def _pick_fences(self, *_):
+        try:
+            from .fence_pick import FencePicker
+            picker = FencePicker(self.app, self)
+            picker.done.connect(self._fences_picked)
+            self._picker = picker
+            self.hide()
+            picker.start()
+        except Exception as exc:
+            self._picker = None
+            self.show()
+            QMessageBox.warning(self, 'Naksha', str(exc))
+
+    def _fences_picked(self, polygons):
+        picker, self._picker = self._picker, None
+        if picker is not None:
+            picker.deleteLater()
+        if polygons:
+            self._picked = (self._cloud_path(), polygons)
+        self._show_pick_count()
+        if not self._unloading:
+            self.show()
+            self.raise_()
+
+    def _show_pick_count(self):
+        polygons = self._picked_polygons()
+        self.pick_button.setText(f'{len(polygons)} fence(s) picked - pick again' if polygons
+                                 else 'Pick in view (hover + click)')
+
     def _scope_changed(self, *_):
-        prj = self.scope.currentData() == 'prj'
+        scope = self.scope.currentData()
+        self.pick_button.setVisible(scope == 'fences')
+        if scope != 'fences':
+            self._picked = None
+        self._show_pick_count()
+        prj = scope == 'prj'
         self.prj_box.setVisible(prj)
         idle = self.worker is None
         self.prj_list.setEnabled(prj and idle)
@@ -1361,13 +1419,14 @@ class NakshaDialog(QDialog):
                 adaptive_thresholds=bool(ground_defaults.get('adaptive_thresholds', False)),
                 complete_ground_from_final_tin=bool(self.ground_complete.isChecked()),
                 fast_tin=self.fast_tin.isChecked(),
+                gap_fill_m=float(self.ground_gap_fill.value()),
             )
             scope = self.scope.currentData()
             polygons = None
             blocks = []
             if scope == 'fences':
                 from gui.lnt_ai_scope import select_fences
-                polygons = select_fences(self.app)
+                polygons = self._picked_polygons() or select_fences(self.app)
                 if not polygons:
                     return
             elif scope == 'prj':
@@ -1440,6 +1499,7 @@ class NakshaDialog(QDialog):
                 self.session = PrjFileSession(self.app, self._prj_pending.pop(0))
             else:
                 self.session = Session(self.app)
+                self.session.fences = polygons
             self._begin_worker(fresh=True)
         except Exception as exc:
             if self.session is not None:
@@ -1635,6 +1695,8 @@ class NakshaDialog(QDialog):
 
     def shutdown(self):
         self._unloading = True
+        if self._picker is not None:
+            self._picker.finish(False)
         if self.worker is not None:
             self.cancel()
             self.hide()

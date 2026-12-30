@@ -256,6 +256,9 @@ class GroundParams:
     sgf_override_max_slope: bool = False
     sgf_override_island_size: bool = False
     sgf_override_island_height: bool = False
+    # After either method, also take candidates lying no more than this above the
+    # finished ground surface, so no unclassified specks remain. 0 = off.
+    gap_fill_m: float = 0.0
 
     def __post_init__(self):
         if self.method not in GROUND_METHODS:
@@ -1581,6 +1584,93 @@ def _ground_above_surface(points):
                                    > above)
 
 
+def _near_ground_surface(xyz, surface, candidates, height, check_cancel,
+                         progress=lambda done, total: None,
+                         tile=100.0, halo=10.0, below=0.5, thin=0.5):
+    """Candidates within *height* above (or *below* under) the TIN of *surface*.
+
+    The TIN is built from one averaged ground point per *thin* cell, and points
+    clearly above or under the nearby ground are dropped before interpolating.
+    Works tile by tile so a large cloud never needs one huge triangulation.
+    """
+    from scipy.interpolate import LinearNDInterpolator
+    from scipy.ndimage import maximum_filter, minimum_filter
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    near = np.zeros(len(candidates), dtype=bool)
+    if len(surface) < 3 or not len(candidates):
+        return near
+    origin = xyz[surface, :2].min(axis=0)
+    ground = xyz[surface] - (origin[0], origin[1], 0.0)
+
+    # One averaged point per thin cell.
+    cell = np.floor(ground[:, :2] / thin).astype(np.int64)
+    width = int(cell[:, 1].max()) + 1
+    _, owner = np.unique(cell[:, 0] * width + cell[:, 1], return_inverse=True)
+    owner = np.asarray(owner).reshape(-1)
+    count = np.bincount(owner)
+    ground = np.column_stack([np.bincount(owner, weights=ground[:, i]) / count for i in range(3)])
+    check_cancel()
+
+    # Cheap rejection against the highest and lowest ground in the 3x3 cells around.
+    coarse = 2.0
+    cell = np.floor(ground[:, :2] / coarse).astype(np.int64)
+    shape = tuple(cell.max(axis=0) + 1)
+    top = np.full(shape, -np.inf)
+    bottom = np.full(shape, np.inf)
+    np.maximum.at(top, (cell[:, 0], cell[:, 1]), ground[:, 2])
+    np.minimum.at(bottom, (cell[:, 0], cell[:, 1]), ground[:, 2])
+    top, bottom = maximum_filter(top, size=3), minimum_filter(bottom, size=3)
+    keep = []
+    for start in range(0, len(candidates), 2_000_000):
+        check_cancel()
+        points = xyz[candidates[start:start + 2_000_000]]
+        at = np.floor((points[:, :2] - origin) / coarse).astype(np.int64)
+        at = np.clip(at, 0, np.array(shape) - 1)
+        high, low = top[at[:, 0], at[:, 1]], bottom[at[:, 0], at[:, 1]]
+        unknown = ~np.isfinite(high)          # no ground nearby: let the TIN decide
+        possible = unknown | ((points[:, 2] <= high + height) & (points[:, 2] >= low - below))
+        keep.append(start + np.flatnonzero(possible))
+    keep = np.concatenate(keep)
+    if not len(keep):
+        return near
+
+    qxy = xyz[candidates[keep], :2] - origin
+    cells = np.floor(qxy / tile).astype(np.int64)
+    keys, owner = np.unique(cells, axis=0, return_inverse=True)
+    owner = np.asarray(owner).reshape(-1)
+    order = np.argsort(owner, kind='stable')
+    ends = np.cumsum(np.bincount(owner, minlength=len(keys)))
+    by_x = np.argsort(ground[:, 0])
+    xs = ground[by_x, 0]
+    def fill(k):
+        low, high = keys[k] * tile - halo, (keys[k] + 1) * tile + halo
+        strip = by_x[np.searchsorted(xs, low[0]):np.searchsorted(xs, high[0], side='right')]
+        local = strip[(ground[strip, 1] >= low[1]) & (ground[strip, 1] <= high[1])]
+        if len(local) < 3:
+            return
+        rows = order[ends[k - 1] if k else 0:ends[k]]
+        try:
+            z = LinearNDInterpolator(ground[local, :2] - low, ground[local, 2])(qxy[rows] - low)
+        except Exception:       # collinear ground in this tile: no surface to fill
+            return
+        rise = xyz[candidates[keep[rows]], 2] - z
+        near[keep[rows]] = (rise <= height) & (rise >= -below)     # NaN (outside) is False
+
+    # Squares are independent and write separate rows, so they run side by side.
+    with ThreadPoolExecutor(max_workers=max(1, min(_worker_count(), len(keys), 8))) as pool:
+        jobs = [pool.submit(fill, k) for k in range(len(keys))]
+        try:
+            for done, job in enumerate(as_completed(jobs)):
+                job.result()
+                check_cancel()
+                progress(done, len(keys))
+        except BaseException:
+            for job in jobs:
+                job.cancel()
+            raise
+    return near
+
+
 def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current_ground=None,
                          writable=None, exclude_classes=(),
                          check_cancel=lambda: None, progress=lambda p, t: None):
@@ -1664,6 +1754,16 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
             high = high[cand_mask[high]]      # never ground that already existed
             accepted[high] = False
             trimmed = int(len(high))
+    filled = 0
+    if params.gap_fill_m > 0:
+        progress(97, 'Filling gaps in the ground')
+        surface = np.flatnonzero(accepted | ground_mask)
+        rest = np.flatnonzero(cand_mask & ~accepted)
+        take = rest[_near_ground_surface(
+            xyz, surface, rest, float(params.gap_fill_m), check_cancel,
+            progress=lambda k, n: progress(97, f'Filling gaps in the ground: square {k + 1} of {n}'))]
+        accepted[take] = True
+        filled = int(len(take))
     changed_idx = np.flatnonzero(accepted & cand_mask)
     if len(changed_idx):
         after[changed_idx] = to_class
@@ -1678,6 +1778,7 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
     else:
         raw['messages'] = 'progressive TIN densification (plugin implementation)'
     raw['trimmed_above_surface'] = trimmed
+    raw['gap_filled'] = filled
     return after, dict(changed=int(len(changed_idx)), raw=raw)
 
 
