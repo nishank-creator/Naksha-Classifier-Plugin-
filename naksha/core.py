@@ -1759,9 +1759,18 @@ def classify_ground_pass(xyz, before, to_class, from_classes, params, *, current
         progress(97, 'Filling gaps in the ground')
         surface = np.flatnonzero(accepted | ground_mask)
         rest = np.flatnonzero(cand_mask & ~accepted)
-        take = rest[_near_ground_surface(
-            xyz, surface, rest, float(params.gap_fill_m), check_cancel,
-            progress=lambda k, n: progress(97, f'Filling gaps in the ground: square {k + 1} of {n}'))]
+        height = float(params.gap_fill_m)
+        try:                        # height grid: GPU when usable, else CPU
+            from .grid_fill import near_ground
+            near = near_ground(xyz, surface, rest, height, check_cancel)
+        except InterruptedError:
+            raise
+        except Exception as exc:    # no PyTorch, huge extent or GPU failure
+            print(f'[Naksha] Grid gap fill unavailable, using triangulation: {exc}')
+            near = _near_ground_surface(
+                xyz, surface, rest, height, check_cancel,
+                progress=lambda k, n: progress(97, f'Filling gaps in the ground: square {k + 1} of {n}'))
+        take = rest[near]
         accepted[take] = True
         filled = int(len(take))
     changed_idx = np.flatnonzero(accepted & cand_mask)

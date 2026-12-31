@@ -818,7 +818,9 @@ def sgf_ground_v2(xyz, trusted, params, cell, check_cancel=lambda: None,
         recovered += added
         if added < max(50, 0.0005 * n):
             break
-    if os.environ.get('NAKSHA_PLUGIN_SGF_TIN', '1') != '0':
+    # The gap fill recovers what TIN refinement adds, far faster, so skip it then.
+    if (float(getattr(params, 'gap_fill_m', 0.0)) <= 0
+            and os.environ.get('NAKSHA_PLUGIN_SGF_TIN', '1') != '0'):
         _tin_refine(xyz, ground, surf, slope_r, island, x0, y0, cell, da, slope,
                     bool(getattr(params, 'add_only_upward', False)), stats, check_cancel, params=params)
     # iteration distance / angle (and reduce-angle-on-short-edges) limits

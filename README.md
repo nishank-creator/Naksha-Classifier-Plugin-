@@ -44,6 +44,8 @@ Other behaviour:
 
 **Ground gaps:** **Fill gaps up to (m)** (default 0.30) also classifies source-class points this close above the finished ground surface. Use 0.10 to take less low vegetation, or 0 to turn it off. Tick only the source classes that may become ground.
 
+**GPU:** the ground gap fill uses an NVIDIA GPU automatically when PyTorch can use it, and the CPU otherwise. The other ground steps run on the CPU. To check a PC, run `python gpu_check.py` in the `naksha` folder with Naksha's Python.
+
 For large or bundled power lines, set **Line type** on the Wires tab to **Transmission**. It widens the wire spacing and tolerance, so check the result near trees.
 
 ## Rebuilding the native library

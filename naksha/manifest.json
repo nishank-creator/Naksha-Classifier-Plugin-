@@ -1,6 +1,6 @@
 {
   "name": "Naksha",
-  "version": "1.16.1",
+  "version": "1.18.0",
   "author": "Naksha",
   "entry": "plugin.py",
   "class": "NakshaPlugin",
